@@ -96,7 +96,8 @@ int main(){
   drive(box,wire,malformed);assert(malformed->status==MailboxStatus::Invalid);wire.badSize=false;
   // Missing mailbox response never blocks PDO ownership; hundreds of ticks remain available.
   auto missing=box.submit(MailboxRequest::Kind::Write,1,0x34c6,1,4,99);
-  while(!wire.pending)box.tick();wire.frozen=true;
+  while(!wire.pending)box.tick();
+  wire.frozen=true;
   int pdoCycles=0;for(int i=0;i<200;++i){box.tick();++pdoCycles;}
   assert(pdoCycles==200 && missing->status==MailboxStatus::Pending);
   box.tick(AsyncMailbox::Clock::now()+std::chrono::seconds(1));
