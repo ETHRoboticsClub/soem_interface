@@ -22,6 +22,8 @@
 
 #include <soem_interface_rsl/EthercatBusBase.hpp>
 
+#include "WorkingCounterReport.hpp"
+
 #include <algorithm>
 #include <soem_interface_rsl/EthercatSlaveBase.hpp>
 
@@ -279,14 +281,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
           (!diagnosticSweep_ && updateReadStamp_ - lastSweepEnd_ >= EthercatBusBase::kDegradedSweepPeriod)) {
         diagnosticSweep_ = true;
       }
-      // The running count is part of the message, so one line per period already tells how long the bus has been degraded.
-      MELO_WARN_THROTTLE_STREAM(wkcTooLowLogPeriodSec_, "[soem_interface_rsl::" << getName() << "] Working counter is too low: " << wkc_.load()
-                                                        << " < " << expectedWorkingCounter << " (" << workingCounterTooLowCounter_
-                                                        << " cycles in a row)");
-      if (workingCounterTooLowCounter_ > maxWorkingCounterTooLow_) {
-        MELO_ERROR_THROTTLE_STREAM(wkcTooLowLogPeriodSec_, "[soem_interface_rsl::" << getName() << "] Bus is not ok. Too many working counter too low in a row: "
-                                                           << workingCounterTooLowCounter_)
-      }
+      reportWorkingCounter(expectedWorkingCounter);
       // The working counter is one sum over the frame. When it equals exactly
       // what the slaves the AL sweep sees exchanging contribute, their data is
       // valid and only the others are withheld: one rebooted or unpowered slave
@@ -306,6 +301,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     }
     // Reset working counter too low counter.
     workingCounterTooLowCounter_ = 0;
+    reportWorkingCounter(expectedWorkingCounter);
 
     //! Each slave attached to this bus reads its data to the buffer.
     for (auto& slave : slaves_) {
@@ -399,6 +395,34 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   }
 
   bool busIsOk() const { return workingCounterTooLowCounter_ < maxWorkingCounterTooLow_; }
+
+  void reportWorkingCounter(int expectedWorkingCounter) {
+    using Event = WorkingCounterReport::Event;
+    const auto& report = workingCounterReport_;
+    switch (workingCounterReport_.update(workingCounterTooLowCounter_, WorkingCounterReport::Clock::now())) {
+      case Event::None:
+        break;
+      case Event::Shortfalls:
+        MELO_WARN_STREAM("[soem_interface_rsl::" << getName() << "] Working counter is too low: " << wkc_.load() << " < "
+                                                 << expectedWorkingCounter << " (" << report.shortfalls()
+                                                 << " shortfall(s) began since the last report)")
+        break;
+      case Event::BusLost:
+        MELO_ERROR_STREAM("[soem_interface_rsl::" << getName() << "] Bus is not ok: working counter too low for "
+                                                  << report.lostCycles() << " cycles in a row (" << wkc_.load() << " < "
+                                                  << expectedWorkingCounter << ")")
+        break;
+      case Event::StillLost:
+        MELO_ERROR_STREAM("[soem_interface_rsl::" << getName() << "] Bus is still not ok: working counter too low for "
+                                                  << report.lostCycles() << " cycles in a row (" << wkc_.load() << " < "
+                                                  << expectedWorkingCounter << ")")
+        break;
+      case Event::BusRecovered:
+        MELO_WARN_STREAM("[soem_interface_rsl::" << getName() << "] Bus is ok again after " << report.lostCycles()
+                                                 << " cycles with a too-low working counter")
+        break;
+    }
+  }
 
   MailboxRequest::Ptr requestSdo(uint16_t slave, uint16_t index, uint8_t sub, uint8_t size,
                                  bool write, uint32_t value) {
@@ -1009,8 +1033,9 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   unsigned int workingCounterTooLowCounter_{0};
   //! Maximal number of working counter to low.
   const unsigned int maxWorkingCounterTooLow_{100};
-  //! Minimum spacing of the working-counter warnings; the cyclic loop would otherwise emit one line per bus cycle.
-  const double wkcTooLowLogPeriodSec_{1.0};
+  //! Reports the bus going not ok and coming back once each; while it stays not ok, a reminder
+  //! at most every 30 s, so a bus that is down for good does not fill the log.
+  WorkingCounterReport workingCounterReport_{maxWorkingCounterTooLow_, std::chrono::seconds(30)};
 
   //! Bus Diagnosis Counters, and dl status log
   BusDiagnosisLog busDiagnosisLog_{};
