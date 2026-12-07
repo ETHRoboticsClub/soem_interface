@@ -37,6 +37,8 @@ struct ScriptedMailbox final : MailboxTransport {
   // write moves it as a slave would: the acknowledge bit clears the error and its code,
   // and OP is taken from SAFE-OP without an error unless refuseOp.
   std::map<uint16_t, std::array<uint8_t, 32>> replies;
+  // Per (slave, register), what a read of that register answers; ahead of the others.
+  std::map<std::pair<uint16_t, uint16_t>, std::array<uint8_t, 32>> registerReplies;
   std::vector<std::pair<uint16_t, uint16_t>> alControls; // (slave, AL control written)
   bool refuseOp{false};
   std::set<uint16_t> silent; // stations that answer no addressed datagram
@@ -87,8 +89,13 @@ struct ScriptedMailbox final : MailboxTransport {
     }
     if (silent.count(slave))
       return 0;
+    const auto exact = registerReplies.find({slave, reg});
     const auto own = replies.find(slave);
-    std::copy_n((own == replies.end() ? registerReply : own->second).begin(), size, data);
+    std::copy_n((exact != registerReplies.end() ? exact->second
+                 : own == replies.end()          ? registerReply
+                                                 : own->second)
+                    .begin(),
+                size, data);
     return 1;
   }
   void cancel() override { flight = false; }
@@ -436,7 +443,8 @@ TEST(BusCore, FirstLowCycleSchedulesAnAlSweepWhoseAnswerIsObservedPerSlave) {
   f.transport->mailbox_.registerReply = {0x14, 0x00, 0,
                                          0,    0x1b, 0x00}; // SAFE-OP + error, code 0x001b
   f.transport->wkc_ = f.transport->expectedWorkingCounter() - 1;
-  for (int i = 0; i < 6; ++i) {
+  // The shortfall's sweep reads each slave's AL status, then its ESC error counters.
+  for (int i = 0; i < 10; ++i) {
     f.bus->updateWrite();
     f.bus->updateRead();
   }
@@ -776,3 +784,68 @@ TEST(BusCore, AnOperationalRequestNobodyRenewsEnds) {
   EXPECT_NE(f.bus->getSlaveALStatus(2).state, kOp);
 }
 
+TEST(BusCore, AShortfallRecordsTheAffectedSlavesAlStateAndEscCountersOnce) {
+  Fixture f;
+  ASSERT_TRUE(f.startup());
+  f.activate();
+  auto& mailbox = f.transport->mailbox_;
+  mailbox.registerReply = {kOp, 0, 0, 0, 0, 0};
+  mailbox.registerReplies[{1, 0x0130}] = {kOp, 0, 0, 0, 0, 0};
+  mailbox.registerReplies[{1, 0x0300}] = {}; // a clean link
+  mailbox.registerReplies[{2, 0x0130}] = {kSafeOp | 0x10, 0, 0, 0, 0x1b, 0};
+  std::array<uint8_t, 32> counters{};
+  counters[0x03] = 5; // RX physical errors, port 1
+  counters[0x11] = 1; // lost link, port 1
+  mailbox.registerReplies[{2, 0x0300}] = counters;
+  EXPECT_EQ(f.bus->linkEvidenceGeneration(), 0u);
+  f.transport->wkc_ = f.transport->expectedWorkingCounter() - 2;
+  ASSERT_TRUE(cycleUntil(f, [&] { return f.bus->linkEvidenceGeneration() == 1; }, kCountWait));
+  const auto evidence = f.bus->getLinkEvidence();
+  EXPECT_EQ(evidence.workingCounter, 4);
+  EXPECT_EQ(evidence.expectedWorkingCounter, 6);
+  ASSERT_EQ(evidence.slaves.size(), 1u) << "slave 1 stayed in OP with no counter moving";
+  const auto& slave = evidence.slaves[0];
+  EXPECT_EQ(slave.address, 2);
+  EXPECT_TRUE(slave.answered);
+  EXPECT_EQ(slave.state, kSafeOp | 0x10);
+  EXPECT_EQ(slave.code, 0x1b);
+  ASSERT_TRUE(slave.countersRead);
+  EXPECT_TRUE(slave.countersMoved);
+  const auto lines = EthercatBusBase::describeLinkEvidence("eno1", evidence);
+  ASSERT_EQ(lines.size(), 1u);
+  for (const std::string part : {"working counter 4 < 6", "s2 (slave 2)", "SAFE_OP", "ERROR",
+                                 "code 0x001b", "Sync manager watchdog", "rx_phy_p1=5",
+                                 "lost_link_p1=1", "(moved)"})
+    EXPECT_NE(lines[0].find(part), std::string::npos) << part << " in: " << lines[0];
+  // The bus going not ok after its hundredth low cycle records once more; then, while the
+  // shortfall goes on, later sweeps observe but neither read counters nor record again
+  // within the report's 30 s reminder period.
+  ASSERT_TRUE(cycleUntil(f, [&] { return f.bus->linkEvidenceGeneration() == 2; }, kCountWait));
+  EXPECT_FALSE(f.bus->busIsOk());
+  const std::string counterRead = "mbx:start:2:" + std::to_string(0x0300);
+  const std::string alRead = "mbx:start:2:" + std::to_string(0x0130);
+  f.log.events.clear();
+  cycleUntil(f, [] { return false; }, 4 * EthercatBusBase::kDegradedSweepPeriod);
+  EXPECT_GE(std::count(f.log.events.begin(), f.log.events.end(), alRead), 2);
+  EXPECT_EQ(std::count(f.log.events.begin(), f.log.events.end(), counterRead), 0);
+  EXPECT_EQ(f.bus->linkEvidenceGeneration(), 2u);
+}
+
+TEST(BusCore, LinkEvidenceNamesASilentSlaveAndAShortfallNoSlaveExplains) {
+  EthercatBusBase::LinkEvidence evidence;
+  evidence.workingCounter = 3;
+  evidence.expectedWorkingCounter = 6;
+  auto lines = EthercatBusBase::describeLinkEvidence("eno1", evidence);
+  ASSERT_EQ(lines.size(), 1u);
+  EXPECT_NE(lines[0].find("every slave in OP and no ESC error counter moved"), std::string::npos)
+      << lines[0];
+  EthercatBusBase::SlaveLinkEvidence silent;
+  silent.address = 7;
+  silent.name = "drive7";
+  evidence.slaves.push_back(silent);
+  lines = EthercatBusBase::describeLinkEvidence("eno1", evidence);
+  ASSERT_EQ(lines.size(), 1u);
+  EXPECT_NE(lines[0].find("drive7 (slave 7): no answer (off the bus); ESC counters unread"),
+            std::string::npos)
+      << lines[0];
+}

@@ -31,6 +31,7 @@
 // access goes through the BusTransport.
 #include <soem_rsl/ethercat.h>
 
+#include <cstdio>
 #include <set>
 #include <sstream>
 
@@ -175,6 +176,9 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       // some slave might require SAFE_OP during setup...
       busDiagnosisLog_.errorCounters_.resize(slaves_.size());
       operationalWanted_.assign(slaves_.size() + 1, {});
+      sweepCounters_.assign(slaves_.size(), {});
+      sweepCountersRead_.assign(slaves_.size(), false);
+      recordedCounters_.assign(slaves_.size(), {});
       nSlaves_ = slaves_.size();
       initlialized_ = true;
       setStateLocked(EC_STATE_PRE_OP);
@@ -404,11 +408,13 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       case Event::None:
         break;
       case Event::Shortfalls:
+        recordEvidenceNext(expectedWorkingCounter);
         MELO_WARN_STREAM("[soem_interface_rsl::" << getName() << "] Working counter is too low: " << wkc_.load() << " < "
                                                  << expectedWorkingCounter << " (" << report.shortfalls()
                                                  << " shortfall(s) began since the last report)")
         break;
       case Event::BusLost:
+        recordEvidenceNext(expectedWorkingCounter);
         MELO_ERROR_STREAM("[soem_interface_rsl::" << getName() << "] Bus is not ok: working counter too low for "
                                                   << report.lostCycles() << " cycles in a row (" << wkc_.load() << " < "
                                                   << expectedWorkingCounter << ")")
@@ -454,22 +460,23 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
           const bool silent = status == MailboxStatus::Timeout || status == MailboxStatus::TransportError;
           observedAL_[address].store(silent ? uint32_t(EC_STATE_NONE) : kUnobservedAL);
         }
-        if (diagnosticCounters_) {
+        // A slave that did not answer its AL read would only time out again.
+        if ((diagnosticCounters_ || sweepEvidence_) && status == MailboxStatus::Success) {
           diagnosticRequest_ = mailbox_.submit(MailboxRequest::Kind::Register, address,
-              static_cast<uint16_t>(REG::ERROR_COUNTERS::FRAME_ERROR_PORT0_ADDR), 0,
-              REG::ERROR_COUNTERS_LIST.memorySize());
+              kEscCountersBase, 0, kEscCountersSpan);
           return;
         }
       } else if (status == MailboxStatus::Success) {
+        const auto& raw = diagnosticRequest_->registers;
         size_t i = 0;
-        auto* raw = reinterpret_cast<std::byte*>(diagnosticRequest_->registers.data());
         for (const auto& reg : REG::ERROR_COUNTERS_LIST) {
-          const auto value = REG::ERROR_COUNTERS_LIST.getValueFromRawAs<uint8_t>(
-              reg.addrEnum, raw, REG::ERROR_COUNTERS_LIST.memorySize());
+          const uint8_t value = raw[reg.addr - kEscCountersBase];
           auto& counter = busDiagnosisLog_.errorCounters_[diagnosticSlave_][i++];
           counter.fullValue += static_cast<uint8_t>(value - counter.previousValue);
           counter.previousValue = value;
         }
+        std::copy_n(raw.begin(), kEscCountersSpan, sweepCounters_[diagnosticSlave_].begin());
+        sweepCountersRead_[diagnosticSlave_] = true;
       }
       diagnosticRequest_.reset();
       if (++diagnosticSlave_ == slaves_.size()) {
@@ -484,9 +491,16 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
         }
         busDiagnosisLog_.fullyUpdated = true;
         lastSweepEnd_ = std::chrono::high_resolution_clock::now();
+        if (sweepEvidence_) recordEvidence();
+        sweepEvidence_ = false;
       }
     }
     if (diagnosticSweep_ && !slaves_.empty()) {
+      if (diagnosticSlave_ == 0) {
+        sweepEvidence_ = evidencePending_;
+        evidencePending_ = false;
+        std::fill(sweepCountersRead_.begin(), sweepCountersRead_.end(), false);
+      }
       diagnosticRequest_ = mailbox_.submit(MailboxRequest::Kind::Register,
           static_cast<uint16_t>(slaves_[diagnosticSlave_]->getAddress()), ECT_REG_ALSTAT, 0, 6);
     }
@@ -572,6 +586,48 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       recoveryRequest_ = mailbox_.submit(MailboxRequest::Kind::Register, slave, ECT_REG_ALSTAT, 0, 6);
       return;
     }
+  }
+
+  void recordEvidenceNext(int expectedWorkingCounter) {
+    evidencePending_ = true;
+    diagnosticSweep_ = true;
+    evidenceWkc_ = wkc_.load();
+    evidenceExpectedWkc_ = expectedWorkingCounter;
+  }
+
+  // At the end of an evidence sweep: the slaves out of OP or silent, and those whose ESC
+  // error counters moved since the previous record.
+  void recordEvidence() {
+    EthercatBusBase::LinkEvidence evidence;
+    evidence.workingCounter = evidenceWkc_;
+    evidence.expectedWorkingCounter = evidenceExpectedWkc_;
+    for (size_t i = 0; i < slaves_.size(); ++i) {
+      const auto address = static_cast<uint16_t>(slaves_[i]->getAddress());
+      const uint32_t observed = observedAL_[address].load();
+      EthercatBusBase::SlaveLinkEvidence slave;
+      slave.address = address;
+      slave.answered = observed != kUnobservedAL && (observed & 0x0f) != EC_STATE_NONE;
+      slave.state = slave.answered ? uint16_t(observed) : uint16_t(EC_STATE_NONE);
+      slave.code = slave.answered ? uint16_t(observed >> 16) : 0;
+      slave.countersRead = sweepCountersRead_[i];
+      if (slave.countersRead) {
+        slave.counters = sweepCounters_[i];
+        slave.countersMoved = slave.counters != recordedCounters_[i];
+        recordedCounters_[i] = slave.counters;
+      }
+      if (slave.answered && slave.state == EC_STATE_OPERATIONAL && !slave.countersMoved) continue;
+      slave.name = slaves_[i]->getName();
+      evidence.slaves.push_back(std::move(slave));
+    }
+    evidence.generation = linkEvidenceGeneration_.load() + 1;
+    linkEvidence_ = std::move(evidence);
+    linkEvidenceGeneration_.store(linkEvidence_.generation);
+  }
+
+  uint64_t linkEvidenceGeneration() const { return linkEvidenceGeneration_.load(); }
+  EthercatBusBase::LinkEvidence getLinkEvidence() const {
+    std::lock_guard<std::mutex> guard(contextMutex_);
+    return linkEvidence_;
   }
 
   // A slave that lost power forgets its station address, so the AL sweep can
@@ -695,15 +751,14 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       // one frame per slave.( BRD call would OR together the error counters, therefore for exact number one frame per slave required.)
       // we therefore continously update our saved values by mixing in a single datagram per call to this function and sweeping over the
       // slaves.
-      std::byte rawData[REG::ERROR_COUNTERS_LIST.memorySize()];
-      memset(rawData, 0xbe, REG::ERROR_COUNTERS_LIST.memorySize());
+      uint8_t rawData[kEscCountersSpan];
+      memset(rawData, 0xbe, kEscCountersSpan);
       std::lock_guard<std::mutex> guard(contextMutex_);
-      if (transport_->readRegister(static_cast<uint16_t>(selectedSlave->getAddress()),
-                                   static_cast<uint16_t>(REG::ERROR_COUNTERS::FRAME_ERROR_PORT0_ADDR),
-                                   REG::ERROR_COUNTERS_LIST.memorySize(), rawData, std::chrono::microseconds(EC_TIMEOUTRET3))) {
+      if (transport_->readRegister(static_cast<uint16_t>(selectedSlave->getAddress()), kEscCountersBase,
+                                   kEscCountersSpan, rawData, std::chrono::microseconds(EC_TIMEOUTRET3))) {
         size_t currentRegNo{0};
         for (const auto& reg : REG::ERROR_COUNTERS_LIST) {
-          uint8_t value = REG::ERROR_COUNTERS_LIST.getValueFromRawAs<uint8_t>(reg.addrEnum, rawData, REG::ERROR_COUNTERS_LIST.memorySize());
+          uint8_t value = rawData[reg.addr - kEscCountersBase];
           if (busDiagnosisLog_.errorCounters_[busDiagOfCurrentSlave_][currentRegNo].previousValue > value) {
             // we had an overflow, (or multiple..) lets assume it was one, we just have to diagnose fast enough..
             busDiagnosisLog_.errorCounters_[busDiagOfCurrentSlave_][currentRegNo].fullValue +=
@@ -894,6 +949,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       for (auto& status : observedAL_) status.store(kUnobservedAL);
       diagnosticSlave_ = 0;
       diagnosticSweep_ = false;
+      sweepEvidence_ = evidencePending_ = false;
       countRequest_.reset();
       recoveryRequest_.reset();
       std::fill(operationalWanted_.begin(), operationalWanted_.end(), std::chrono::steady_clock::time_point{});
@@ -1119,6 +1175,16 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   MailboxRequest::Ptr diagnosticRequest_;
   std::chrono::time_point<std::chrono::high_resolution_clock> lastSweepEnd_{};
   MailboxRequest::Ptr countRequest_;
+  // The ESC error counters span 0x0300 to 0x0313 with two reserved bytes at 0x030E: the
+  // lost-link counters sit at their own addresses, not packed after the PDI counter.
+  static constexpr uint16_t kEscCountersBase = 0x0300;
+  static constexpr uint8_t kEscCountersSpan = 0x0314 - kEscCountersBase;
+  bool evidencePending_{false}, sweepEvidence_{false};
+  int evidenceWkc_{0}, evidenceExpectedWkc_{0};
+  std::vector<std::array<uint8_t, 20>> sweepCounters_, recordedCounters_; // per slave index
+  std::vector<bool> sweepCountersRead_;
+  EthercatBusBase::LinkEvidence linkEvidence_; // protected by contextMutex_
+  std::atomic<uint64_t> linkEvidenceGeneration_{0};
   // Per slave address, until when requestOperational wants it back in OP.
   std::vector<std::chrono::steady_clock::time_point> operationalWanted_;
   MailboxRequest::Ptr recoveryRequest_;
@@ -1367,6 +1433,50 @@ std::optional<int> EthercatBusBase::getRespondingSlaves() const { return pImpl_-
 int EthercatBusBase::probeSlaveCount() { return pImpl_->probeSlaveCount(); }
 bool EthercatBusBase::cyclicActive() const { return pImpl_->cyclicActive(); }
 bool EthercatBusBase::requestOperational(uint16_t slave) { return pImpl_->requestOperational(slave); }
+uint64_t EthercatBusBase::linkEvidenceGeneration() const { return pImpl_->linkEvidenceGeneration(); }
+EthercatBusBase::LinkEvidence EthercatBusBase::getLinkEvidence() const { return pImpl_->getLinkEvidence(); }
 
+std::vector<std::string> EthercatBusBase::describeLinkEvidence(const std::string& bus, const LinkEvidence& evidence) {
+  std::vector<std::string> lines;
+  std::ostringstream head;
+  head << "[soem_interface_rsl::" << bus << "] working counter " << evidence.workingCounter << " < "
+       << evidence.expectedWorkingCounter << ": ";
+  if (evidence.slaves.empty()) {
+    lines.push_back(head.str() + "every slave in OP and no ESC error counter moved (a frame lost or late on the master's side)");
+    return lines;
+  }
+  for (const auto& slave : evidence.slaves) {
+    std::ostringstream line;
+    line << head.str() << slave.name << " (slave " << slave.address << "): ";
+    if (!slave.answered) {
+      line << "no answer (off the bus)";
+    } else {
+      char code[8];
+      std::snprintf(code, sizeof(code), "0x%04x", slave.code);
+      line << "AL " << getStateString(slave.state) << ", code " << code << " " << ec_ALstatuscode2string(slave.code);
+    }
+    if (!slave.countersRead) {
+      line << "; ESC counters unread";
+    } else {
+      const auto& c = slave.counters;
+      std::ostringstream counts;
+      const auto add = [&counts](const std::string& label, uint8_t value) {
+        if (value != 0) counts << " " << label << "=" << int(value);
+      };
+      for (int port = 0; port < 4; ++port) {
+        add("rx_frame_p" + std::to_string(port), c[2 * port]);
+        add("rx_phy_p" + std::to_string(port), c[2 * port + 1]);
+        add("fwd_p" + std::to_string(port), c[0x08 + port]);
+        add("lost_link_p" + std::to_string(port), c[0x10 + port]);
+      }
+      add("ecat_pu", c[0x0C]);
+      add("pdi", c[0x0D]);
+      line << "; ESC counters" << (counts.str().empty() ? " all zero" : counts.str())
+           << (slave.countersMoved ? " (moved)" : " (unchanged)");
+    }
+    lines.push_back(line.str());
+  }
+  return lines;
+}
 
 }  // namespace soem_interface_rsl
