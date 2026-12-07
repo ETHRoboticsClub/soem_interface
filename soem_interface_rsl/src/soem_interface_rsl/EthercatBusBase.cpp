@@ -174,6 +174,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
 
       // some slave might require SAFE_OP during setup...
       busDiagnosisLog_.errorCounters_.resize(slaves_.size());
+      operationalWanted_.assign(slaves_.size() + 1, {});
       nSlaves_ = slaves_.size();
       initlialized_ = true;
       setStateLocked(EC_STATE_PRE_OP);
@@ -434,6 +435,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     std::lock_guard<std::mutex> guard(contextMutex_);
     if (!cyclicActive_) return;
     mailbox_.tick();
+    serviceRecovery();
     if (diagnosticRequest_) {
       const auto status = diagnosticRequest_->status.load(std::memory_order_acquire);
       if (status == MailboxStatus::Pending) return;
@@ -500,16 +502,76 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     return state == EC_STATE_SAFE_OP || state == EC_STATE_OPERATIONAL;
   }
 
-  // The working counter the slaves seen exchanging produce: 2 for outputs and
-  // 1 for inputs each, as SOEM's expected working counter counts them.
+  // The working counter the slaves seen exchanging produce, as SOEM's expected working
+  // counter counts them: 2 for outputs and 1 for inputs each. A slave in SAFE-OP takes no
+  // outputs and adds only its inputs' 1.
   int exchangingWorkingCounter() {
     int wkc = 0;
     for (const auto& slave : slaves_) {
       const auto address = static_cast<uint16_t>(slave->getAddress());
       if (!exchanging(address)) continue;
-      wkc += (transport_->outputs(address).size > 0 ? 2 : 0) + (transport_->inputs(address).size > 0 ? 1 : 0);
+      const uint32_t observed = observedAL_[address].load();
+      const bool takesOutputs = observed == kUnobservedAL || (observed & 0x0f) == EC_STATE_OPERATIONAL;
+      wkc += (takesOutputs && transport_->outputs(address).size > 0 ? 2 : 0) +
+             (transport_->inputs(address).size > 0 ? 1 : 0);
     }
     return wkc;
+  }
+
+  bool requestOperational(uint16_t slave) {
+    std::lock_guard<std::mutex> guard(contextMutex_);
+    if (!cyclicActive_ || slave == 0 || slave >= operationalWanted_.size()) return false;
+    const uint32_t observed = observedAL_[slave].load();
+    if (observed == kUnobservedAL || (observed & 0x0f) != EC_STATE_SAFE_OP) return false;
+    if (operationalWanted_[slave] <= std::chrono::steady_clock::now())
+      MELO_WARN_STREAM("[soem_interface_rsl::" << getName() << "] Slave " << slaves_[slave - 1]->getName() << " in "
+                                               << EthercatBusBase::getStateString(uint16_t(observed))
+                                               << ": acknowledging and requesting OP")
+    operationalWanted_[slave] = std::chrono::steady_clock::now() + EthercatBusBase::kOperationalRequestHold;
+    return true;
+  }
+
+  // One wanted slave at a time back to OP (requestOperational): read its AL status, then
+  // acknowledge an error or request OP, settle, and read again, until it reports OP, falls
+  // below SAFE-OP, or nobody renews the request.
+  void serviceRecovery() {
+    const auto now = std::chrono::steady_clock::now();
+    if (recoveryRequest_) {
+      const auto status = recoveryRequest_->status.load(std::memory_order_acquire);
+      if (status == MailboxStatus::Pending) return;
+      const uint16_t slave = recoveryRequest_->slave;
+      const bool read = recoveryRequest_->kind == MailboxRequest::Kind::Register;
+      const auto& data = recoveryRequest_->registers;
+      const AlStatus observed{static_cast<uint16_t>(data[0] | (uint16_t(data[1]) << 8)),
+                              static_cast<uint16_t>(data[4] | (uint16_t(data[5]) << 8))};
+      recoveryRequest_.reset();
+      if (!read || status != MailboxStatus::Success) {
+        recoveryNextAt_ = now + EthercatBusBase::kOperationalSettle;
+        return;
+      }
+      transport_->recordAlStatus(slave, observed);
+      observedAL_[slave].store(uint32_t(observed.state) | (uint32_t(observed.code) << 16));
+      if ((observed.state & 0x0f) != EC_STATE_SAFE_OP || now >= operationalWanted_[slave]) {
+        if (observed.state == EC_STATE_OPERATIONAL)
+          MELO_WARN_STREAM("[soem_interface_rsl::" << getName() << "] Slave " << slaves_[slave - 1]->getName()
+                                                   << " is back in OP")
+        operationalWanted_[slave] = {};
+        return;
+      }
+      const uint16_t control = (observed.state & EC_STATE_ERROR) ? uint16_t(EC_STATE_SAFE_OP | EC_STATE_ACK)
+                                                                 : uint16_t(EC_STATE_OPERATIONAL);
+      recoveryRequest_ = mailbox_.submit(MailboxRequest::Kind::RegisterWrite, slave, ECT_REG_ALCTL, 0, 2, control);
+      return;
+    }
+    if (now < recoveryNextAt_) return;
+    const size_t slots = operationalWanted_.size();
+    for (size_t step = 1; step < slots; ++step) {
+      const auto slave = static_cast<uint16_t>(1 + (recoveryCursor_ + step - 1) % (slots - 1));
+      if (now >= operationalWanted_[slave]) continue;
+      recoveryCursor_ = slave;
+      recoveryRequest_ = mailbox_.submit(MailboxRequest::Kind::Register, slave, ECT_REG_ALSTAT, 0, 6);
+      return;
+    }
   }
 
   // A slave that lost power forgets its station address, so the AL sweep can
@@ -833,6 +895,8 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       diagnosticSlave_ = 0;
       diagnosticSweep_ = false;
       countRequest_.reset();
+      recoveryRequest_.reset();
+      std::fill(operationalWanted_.begin(), operationalWanted_.end(), std::chrono::steady_clock::time_point{});
       unconfiguredResponders_.store(-1);
       respondingSlaves_.store(-1);
       nextCountAt_ = std::chrono::high_resolution_clock::now() + EthercatBusBase::kSlaveCountPeriod;
@@ -1055,6 +1119,11 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   MailboxRequest::Ptr diagnosticRequest_;
   std::chrono::time_point<std::chrono::high_resolution_clock> lastSweepEnd_{};
   MailboxRequest::Ptr countRequest_;
+  // Per slave address, until when requestOperational wants it back in OP.
+  std::vector<std::chrono::steady_clock::time_point> operationalWanted_;
+  MailboxRequest::Ptr recoveryRequest_;
+  std::chrono::steady_clock::time_point recoveryNextAt_{};
+  size_t recoveryCursor_{0};
   std::chrono::time_point<std::chrono::high_resolution_clock> nextCountAt_{};
   std::atomic<int> unconfiguredResponders_{-1};  // -1: no count since the bus entered OP
   std::atomic<int> respondingSlaves_{-1};
@@ -1297,5 +1366,7 @@ std::optional<int> EthercatBusBase::getUnconfiguredResponders() const {
 std::optional<int> EthercatBusBase::getRespondingSlaves() const { return pImpl_->getRespondingSlaves(); }
 int EthercatBusBase::probeSlaveCount() { return pImpl_->probeSlaveCount(); }
 bool EthercatBusBase::cyclicActive() const { return pImpl_->cyclicActive(); }
+bool EthercatBusBase::requestOperational(uint16_t slave) { return pImpl_->requestOperational(slave); }
+
 
 }  // namespace soem_interface_rsl

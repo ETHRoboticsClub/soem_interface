@@ -189,6 +189,18 @@ class SOEM_RSL_EXPORT EthercatBusBase : private EthercatBusBaseTemplateAdapter {
   // Slaves answering a broadcast read on a bus that is not started (opens and
   // closes the segment, writes nothing); -1 when started or not openable.
   int probeSlaveCount();
+  // Brings a slave the AL sweep observed in SAFE-OP, with or without the error flag, back
+  // to OP through the mailbox pump: acknowledges the error, requests OP and re-reads the
+  // slave's AL status until it reports OP. A request stands for kOperationalRequestHold;
+  // the caller repeats it while it still wants the slave back, so one nobody renews ends.
+  // Any other observed state is refused: below SAFE-OP the slave's process-data
+  // configuration may be gone, which only a full bring-up restores. The caller decides
+  // whether the slave may take outputs again; this only restores the exchange. Never
+  // blocks. True when the request stands.
+  bool requestOperational(uint16_t slave);
+  static constexpr std::chrono::milliseconds kOperationalRequestHold{100};
+  // Between an AL control write and the read that checks it.
+  static constexpr std::chrono::milliseconds kOperationalSettle{10};
   // True while the bus is in OP: the synchronous SDO calls are refused then
   // and callers must use requestSdo().
   bool cyclicActive() const;

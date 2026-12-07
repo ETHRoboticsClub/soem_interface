@@ -28,9 +28,11 @@ inline const char* mailboxStatusName(MailboxStatus status) {
 }
 struct MailboxRequest {
   using Ptr = std::shared_ptr<MailboxRequest>;
+  // Register: an ESC register read into `registers`; RegisterWrite: `size` (at most 4)
+  // bytes of `writeValue`, little endian, written to the register at `index`.
   // Count: a broadcast read whose working counter, in `value`, is the number of
   // slaves that answered; `slave` is 0.
-  enum class Kind { Read, Write, Register, Count };
+  enum class Kind { Read, Write, Register, RegisterWrite, Count };
   const Kind kind;
   const uint16_t slave, index;
   const uint8_t subindex, size;
@@ -90,7 +92,7 @@ class AsyncMailbox {
     const bool count = kind == MailboxRequest::Kind::Count;
     if (!enabled_ || (slave == 0) != count || slave >= poisoned_.size() || (isCoe(kind) && poisoned_[slave]) || queue_.size() >= kQueueCapacity) {
       request->status = MailboxStatus::Unavailable;
-    } else if (size == 0 || size > (isCoe(kind) ? 4 : 32)) {
+    } else if (size == 0 || size > (isCoe(kind) || kind == MailboxRequest::Kind::RegisterWrite ? 4 : 32)) {
       request->status = MailboxStatus::Invalid;
     } else {
       queue_.push_back({request, Clock::now()});
@@ -121,7 +123,8 @@ class AsyncMailbox {
           case Phase::ReceiveStatus: if (buffer_[0] & 8) phase_ = Phase::Receive; break;
           case Phase::Receive: consume(); break;
           case Phase::Register:
-            std::copy_n(buffer_.begin(), active_->size, active_->registers.begin());
+            if (active_->kind == MailboxRequest::Kind::Register)
+              std::copy_n(buffer_.begin(), active_->size, active_->registers.begin());
             finish(MailboxStatus::Success); break;
           case Phase::Count: break;
         }
@@ -139,7 +142,9 @@ class AsyncMailbox {
         phase_ = Phase::Count;
       } else {
         endpoint_ = transport_.endpoint(active_->slave);
-        phase_ = active_->kind == MailboxRequest::Kind::Register ? Phase::Register : Phase::DrainStatus;
+        const bool register_ = active_->kind == MailboxRequest::Kind::Register ||
+                               active_->kind == MailboxRequest::Kind::RegisterWrite;
+        phase_ = register_ ? Phase::Register : Phase::DrainStatus;
       }
       if (isCoe(active_->kind) && (endpoint_.writeSize < 16 || endpoint_.readSize < 16 ||
           endpoint_.writeSize > buffer_.size() || endpoint_.readSize > buffer_.size())) {
@@ -167,7 +172,12 @@ class AsyncMailbox {
         put16(9, active_->index); buffer_[11] = active_->subindex;
         for (unsigned i = 0; i < active_->size; ++i) buffer_[12 + i] = active_->writeValue >> (8 * i);
         break;
-      case Phase::Register: reg = active_->index; size = active_->size; break;
+      case Phase::Register:
+        reg = active_->index; size = active_->size;
+        write = active_->kind == MailboxRequest::Kind::RegisterWrite;
+        if (write)
+          for (unsigned i = 0; i < size; ++i) buffer_[i] = active_->writeValue >> (8 * i);
+        break;
       case Phase::Count: break;
     }
     inFlight_ = transport_.start(active_->slave, reg, write, buffer_.data(), size);
