@@ -10,12 +10,13 @@ struct Wire : MailboxTransport {
   bool write=false, upload=false;
   int polls=0, submissions=0;
   uint32_t value=0;
+  uint16_t alControl=0, n2=0;
   std::array<uint8_t,1486> tx{};
   std::map<std::pair<uint16_t,uint8_t>,uint32_t> objects;
   MailboxEndpoint endpoint(uint16_t) const override {return {0x1000,128,0x1100,128};}
   uint8_t nextCounter(uint16_t) override {count=count%7+1;return count;}
   bool start(uint16_t, uint16_t r, bool w, const uint8_t* data,uint16_t n) override {
-    assert(!flight);flight=true;reg=r;write=w;size=n;std::copy_n(data,n,tx.begin());++submissions;return true;
+    assert(!flight);flight=true;reg=r;write=w;size=n;std::copy_n(data,n,tx.begin());n2=n;++submissions;return true;
   }
   bool startCount(uint16_t r) override {
     assert(!flight);flight=true;counting=true;reg=r;++submissions;return true;
@@ -49,6 +50,7 @@ struct Wire : MailboxTransport {
       for(unsigned i=0;i<4;++i)data[12+i]=value>>(8*i);
       if(unrelated){data[11]++;unrelated=false;pending=true;}
     }else if(reg==0x0130){data[0]=0x14;data[4]=0x1b;}
+    else if(reg==0x0120){assert(write && n2==2);alControl=tx[0]|(uint16_t(tx[1])<<8);}
     else assert(reg==0x0805);
     return 1;
   }
@@ -89,6 +91,10 @@ int main(){
   drive(box,wire,fault);assert(fault->status==MailboxStatus::Success && fault->value==0x8611);
   auto al=box.submit(MailboxRequest::Kind::Register,1,0x0130,0,6);
   drive(box,wire,al);assert(al->registers[0]==0x14 && al->registers[4]==0x1b);
+  // An ESC register write sends its bytes, little endian, and copies nothing back.
+  auto ack=box.submit(MailboxRequest::Kind::RegisterWrite,1,0x0120,0,2,0x0014);
+  drive(box,wire,ack);assert(ack->status==MailboxStatus::Success && wire.alControl==0x0014 && ack->registers[0]==0);
+  assert(box.submit(MailboxRequest::Kind::RegisterWrite,1,0x0120,0,8,0)->status==MailboxStatus::Invalid);
   wire.abort=true;auto aborted=box.submit(MailboxRequest::Kind::Write,1,0x34c6,1,4,4);
   drive(box,wire,aborted);assert(aborted->status==MailboxStatus::Abort && aborted->abortCode==0x06020000);
   wire.abort=false;wire.badSize=true;

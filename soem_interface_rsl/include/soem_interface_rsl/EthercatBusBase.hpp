@@ -23,6 +23,7 @@
 
 #include <cassert>
 // std
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <optional>
@@ -189,6 +190,45 @@ class SOEM_RSL_EXPORT EthercatBusBase : private EthercatBusBaseTemplateAdapter {
   // Slaves answering a broadcast read on a bus that is not started (opens and
   // closes the segment, writes nothing); -1 when started or not openable.
   int probeSlaveCount();
+  // Brings a slave the AL sweep observed in SAFE-OP, with or without the error flag, back
+  // to OP through the mailbox pump: acknowledges the error, requests OP and re-reads the
+  // slave's AL status until it reports OP. A request stands for kOperationalRequestHold;
+  // the caller repeats it while it still wants the slave back, so one nobody renews ends.
+  // Any other observed state is refused: below SAFE-OP the slave's process-data
+  // configuration may be gone, which only a full bring-up restores. The caller decides
+  // whether the slave may take outputs again; this only restores the exchange. Never
+  // blocks. True when the request stands.
+  bool requestOperational(uint16_t slave);
+  static constexpr std::chrono::milliseconds kOperationalRequestHold{100};
+  // Between an AL control write and the read that checks it.
+  static constexpr std::chrono::milliseconds kOperationalSettle{10};
+  // What the bus saw of its slaves after its working counter fell. Each shortfall the
+  // working-counter report logs (at most once per reminder period) and each loss of the
+  // bus has the next AL sweep also read every answering slave's ESC error counters; the
+  // sweep's end records the slaves out of OP, silent, or whose counters moved since the
+  // previous record. Built on the cyclic thread without I/O; a reader formats and logs it.
+  struct SlaveLinkEvidence {
+    uint16_t address{0};
+    std::string name;
+    bool answered{false};       // its AL status read was answered
+    uint16_t state{0}, code{0}; // AL status (with the error flag) and AL status code
+    bool countersRead{false};
+    // ESC registers 0x0300 to 0x0313 as read: RX frame and physical errors per port
+    // (0x0300 + 2 port, + 1), forwarded RX errors (0x0308 + port), processing-unit and
+    // PDI errors (0x030C, 0x030D), lost links per port (0x0310 + port).
+    std::array<uint8_t, 20> counters{};
+    bool countersMoved{false}; // changed since the previous record (since power-on first)
+  };
+  struct LinkEvidence {
+    uint64_t generation{0}; // 0: nothing recorded yet
+    int workingCounter{0}, expectedWorkingCounter{0}; // at the shortfall
+    std::vector<SlaveLinkEvidence> slaves;
+  };
+  uint64_t linkEvidenceGeneration() const;
+  LinkEvidence getLinkEvidence() const;
+  // One concise line per recorded slave; one line for the bus when none left OP and no
+  // counter moved (a frame lost or late on the master's side).
+  static std::vector<std::string> describeLinkEvidence(const std::string& bus, const LinkEvidence& evidence);
   // True while the bus is in OP: the synchronous SDO calls are refused then
   // and callers must use requestSdo().
   bool cyclicActive() const;
