@@ -113,6 +113,21 @@ int main(){
   wire.frozen=false;wire.pending=false;
   auto other=box.submit(MailboxRequest::Kind::Read,2,0x603f,0,2);
   drive(box,wire,other);assert(other->status==MailboxStatus::Success);
+  // A transaction's timeout is its own: a slave that never answers costs the ones queued
+  // behind it the wait, not their transfer.
+  {
+    Wire shared;AsyncMailbox chain(shared);chain.enable(2);
+    const auto begin=AsyncMailbox::Clock::now();
+    auto silent=chain.submit(MailboxRequest::Kind::Write,1,0x34c6,1,4,7);
+    auto waiting=chain.submit(MailboxRequest::Kind::Write,2,0x34c6,1,4,8);
+    while(!shared.pending)chain.tick(begin);
+    shared.pending=false;
+    const auto later=AsyncMailbox::Clock::now()+AsyncMailbox::kTimeout;
+    chain.tick(later);
+    assert(silent->status==MailboxStatus::Timeout);
+    for(int i=0;i<200 && waiting->status==MailboxStatus::Pending;++i)chain.tick(later);
+    assert(waiting->status==MailboxStatus::Success);
+  }
   box.disable();assert(box.submit(MailboxRequest::Kind::Read,2,0x603f,0,2)->status==MailboxStatus::Unavailable);
   box.enable(2);auto cancelled=box.submit(MailboxRequest::Kind::Read,2,0x603f,0,2);box.tick();box.disable();
   assert(cancelled->status==MailboxStatus::Cancelled && !wire.flight);

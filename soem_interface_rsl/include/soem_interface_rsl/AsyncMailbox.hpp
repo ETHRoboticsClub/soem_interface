@@ -67,7 +67,8 @@ class MailboxTransport {
 class AsyncMailbox {
  public:
   using Clock = std::chrono::steady_clock;
-  // SOEM EC_TIMEOUTRXM: transaction lifetime, never a per-cycle blocking wait.
+  // SOEM EC_TIMEOUTRXM: transaction lifetime, never a per-cycle blocking wait. It starts
+  // when the transaction leaves the queue: a drive that waited for others keeps all of it.
   static constexpr auto kTimeout = std::chrono::microseconds(700000);
   static constexpr size_t kQueueCapacity = 64;
   static constexpr size_t kMaxMailbox = 1486; // SOEM EC_MAXMBX
@@ -95,7 +96,7 @@ class AsyncMailbox {
     } else if (size == 0 || size > (isCoe(kind) || kind == MailboxRequest::Kind::RegisterWrite ? 4 : 32)) {
       request->status = MailboxStatus::Invalid;
     } else {
-      queue_.push_back({request, Clock::now()});
+      queue_.push_back(request);
     }
     return request;
   }
@@ -134,8 +135,8 @@ class AsyncMailbox {
     }
     if (!active_) {
       if (queue_.empty()) return;
-      active_ = queue_.front().request;
-      started_ = queue_.front().queued;
+      active_ = queue_.front();
+      started_ = now;
       queue_.pop_front();
       if (isCoe(active_->kind) && poisoned_[active_->slave]) { finish(MailboxStatus::Unavailable); return; }
       if (active_->kind == MailboxRequest::Kind::Count) {
@@ -190,7 +191,6 @@ class AsyncMailbox {
   static bool isCoe(MailboxRequest::Kind kind) {
     return kind == MailboxRequest::Kind::Read || kind == MailboxRequest::Kind::Write;
   }
-  struct Queued { MailboxRequest::Ptr request; Clock::time_point queued; };
   void put16(size_t at, uint16_t value) { buffer_[at] = value; buffer_[at+1] = value >> 8; }
   uint16_t get16(size_t at) const { return buffer_[at] | (uint16_t(buffer_[at+1]) << 8); }
   uint32_t get32(size_t at) const { return get16(at) | (uint32_t(get16(at+2)) << 16); }
@@ -227,12 +227,12 @@ class AsyncMailbox {
   }
   void cancelLocked() {
     if (active_) finish(MailboxStatus::Cancelled, sentMailbox_);
-    for (auto& queued : queue_) queued.request->status.store(MailboxStatus::Cancelled, std::memory_order_release);
+    for (auto& queued : queue_) queued->status.store(MailboxStatus::Cancelled, std::memory_order_release);
     queue_.clear();
   }
   MailboxTransport& transport_;
   std::mutex mutex_;
-  std::deque<Queued> queue_;
+  std::deque<MailboxRequest::Ptr> queue_;
   std::vector<bool> poisoned_;
   bool enabled_{false}, inFlight_{false}, sentMailbox_{false};
   MailboxRequest::Ptr active_;
