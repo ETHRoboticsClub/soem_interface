@@ -127,6 +127,12 @@ int main(){
     assert(silent->status==MailboxStatus::Timeout);
     for(int i=0;i<200 && waiting->status==MailboxStatus::Pending;++i)chain.tick(later);
     assert(waiting->status==MailboxStatus::Success);
+    // One whose submitter gave up while it was queued is not sent late.
+    const auto taken=shared.objects;
+    auto left=chain.submit(MailboxRequest::Kind::Write,2,0x34c6,1,4,9);
+    left->abandoned=true;
+    for(int i=0;i<200 && left->status==MailboxStatus::Pending;++i)chain.tick(later);
+    assert(left->status==MailboxStatus::Cancelled && shared.objects==taken);
   }
   box.disable();assert(box.submit(MailboxRequest::Kind::Read,2,0x603f,0,2)->status==MailboxStatus::Unavailable);
   box.enable(2);auto cancelled=box.submit(MailboxRequest::Kind::Read,2,0x603f,0,2);box.tick();box.disable();
