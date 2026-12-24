@@ -3,6 +3,9 @@
 #include <cstring>
 #include <map>
 using namespace soem_interface_rsl;
+// What becomes of a datagram: the slave refuses it (WKC 0), or its frame is lost before or after
+// the slave.
+enum class Fate { Answered, Refused, LostBefore, LostAfter };
 struct Wire : MailboxTransport {
   bool flight=false, frozen=false, pending=false, unrelated=false, badSize=false, abort=false, badWkc=false, counting=false;
   int answering=0;
@@ -13,10 +16,15 @@ struct Wire : MailboxTransport {
   uint16_t alControl=0, n2=0;
   std::array<uint8_t,1486> tx{};
   std::map<std::pair<uint16_t,uint8_t>,uint32_t> objects;
+  // The fate of the datagram to `failReg` after `failAfter` more of them.
+  Fate fate=Fate::Answered;uint16_t failReg=0;int failAfter=0;
+  bool gone=false,refuseStart=false;
+  int requests=0;               // mailbox requests the slave took
   MailboxEndpoint endpoint(uint16_t) const override {return {0x1000,128,0x1100,128};}
   uint8_t nextCounter(uint16_t) override {count=count%7+1;return count;}
   bool start(uint16_t, uint16_t r, bool w, const uint8_t* data,uint16_t n) override {
-    assert(!flight);flight=true;reg=r;write=w;size=n;std::copy_n(data,n,tx.begin());n2=n;++submissions;return true;
+    assert(!flight);if(refuseStart){refuseStart=false;return false;}
+    flight=true;reg=r;write=w;size=n;std::copy_n(data,n,tx.begin());n2=n;++submissions;return true;
   }
   bool startCount(uint16_t r) override {
     assert(!flight);flight=true;counting=true;reg=r;++submissions;return true;
@@ -24,13 +32,25 @@ struct Wire : MailboxTransport {
   int poll(uint8_t* data) override {
     ++polls;
     assert(flight);
-    if(frozen)return -1;
+    if(frozen||gone)return -1;
+    if(fate!=Fate::Answered && reg==failReg && failAfter--==0){
+      const Fate now=fate;fate=Fate::Answered;
+      if(now==Fate::Refused){flight=false;return 0;}
+      std::array<uint8_t,1486> unseen;
+      if(now==Fate::LostAfter)serve(unseen.data());
+      gone=true;return -1;
+    }
     flight=false;
     if(counting){counting=false;return answering;}
     if(badWkc)return 0;
+    return serve(data);
+  }
+  int serve(uint8_t* data) {
     std::fill_n(data,size,0);
     if(reg==0x080d)data[0]=pending?8:0;
     else if(reg==0x1000){
+      if(pending)return 0;
+      ++requests;
       assert(write && tx[0]==10 && tx[5]==(3|(count<<4)) && tx[7]==0x20);
       object=tx[9]|(uint16_t(tx[10])<<8);sub=tx[11];upload=tx[8]==0x40;
       if(!upload){
@@ -41,7 +61,8 @@ struct Wire : MailboxTransport {
       }
       pending=true;
     }else if(reg==0x1100){
-      assert(pending);pending=false;
+      if(!pending)return 0;
+      pending=false;
       data[0]=10;data[5]=3|(count<<4);data[7]=0x30;
       data[8]=abort?0x80:(upload?(object==0x603f?0x4b:0x43):0x60);
       if(badSize)data[8]=0x4f;
@@ -54,7 +75,7 @@ struct Wire : MailboxTransport {
     else assert(reg==0x0805);
     return 1;
   }
-  void cancel() override {flight=false;}
+  void cancel() override {flight=gone=false;}
 };
 void drive(AsyncMailbox& box, Wire& wire, MailboxRequest::Ptr request){
   for(int i=0;i<200 && request->status==MailboxStatus::Pending;++i){
@@ -64,6 +85,75 @@ void drive(AsyncMailbox& box, Wire& wire, MailboxRequest::Ptr request){
   assert(request->status!=MailboxStatus::Pending);
 }
 #ifndef MAILBOX_TEST_NO_MAIN
+// A mailbox ticked every 2 ms of its own clock.
+struct Cycles {
+  Wire wire;AsyncMailbox box{wire};AsyncMailbox::Clock::time_point now{std::chrono::hours(1)};
+  Cycles(){box.enable(2);}
+  int run(const MailboxRequest::Ptr& request){
+    int ticks=0;
+    for(;request->status==MailboxStatus::Pending;++ticks){
+      assert(ticks<500);
+      const int polls=wire.polls,submissions=wire.submissions;
+      box.tick(now);now+=std::chrono::milliseconds(2);
+      assert(wire.polls-polls<=1 && wire.submissions-submissions<=1);
+    }
+    return ticks;
+  }
+  MailboxStatus set(uint32_t value,uint16_t slave=1){
+    auto request=box.submit(MailboxRequest::Kind::Write,slave,0x34c6,1,4,value);run(request);return request->status;
+  }
+  MailboxRequest::Ptr get(uint16_t slave=1){
+    auto request=box.submit(MailboxRequest::Kind::Read,slave,0x34c6,1,4);run(request);return request;
+  }
+  uint32_t object(){return wire.objects[{0x34c6,1}];}
+};
+void aLostDatagramEndsNoTransfer(){
+  constexpr uint16_t kSm0Status=0x0805,kSm1Status=0x080d,kRequest=0x1000,kReply=0x1100;
+  struct Case{uint16_t reg;int after;};
+  for(const Case c : {Case{kSm1Status,0},Case{kSm0Status,0},Case{kSm1Status,1},Case{kReply,0}})
+    for(const Fate fate : {Fate::Refused,Fate::LostBefore,Fate::LostAfter}){
+      if(c.reg==kReply && fate==Fate::LostAfter)continue; // the slave has given its reply away
+      Cycles bus;bus.wire.failReg=c.reg;bus.wire.failAfter=c.after;bus.wire.fate=fate;
+      assert(bus.set(5)==MailboxStatus::Success && bus.object()==5 && bus.wire.requests==1);
+      assert(bus.wire.fate==Fate::Answered);
+      assert(bus.set(6)==MailboxStatus::Success && bus.object()==6);
+    }
+  // The request is sent again only when the slave refused it, and with the same counter.
+  for(const Fate fate : {Fate::Refused,Fate::LostAfter}){
+    Cycles bus;bus.wire.failReg=kRequest;bus.wire.fate=fate;
+    assert(bus.set(5)==MailboxStatus::Success && bus.object()==5);
+    assert(bus.wire.requests==1 && bus.wire.count==1);
+  }
+  // A frame the network stack did not take was never sent.
+  {
+    Cycles bus;bus.wire.refuseStart=true;
+    assert(bus.set(5)==MailboxStatus::Success && bus.wire.requests==1);
+  }
+  // Register reads and counts too.
+  {
+    Cycles bus;bus.wire.failReg=0x0130;bus.wire.fate=Fate::LostBefore;
+    auto al=bus.box.submit(MailboxRequest::Kind::Register,1,0x0130,0,6);
+    bus.run(al);assert(al->status==MailboxStatus::Success && al->registers[0]==0x14);
+    bus.wire.answering=2;bus.wire.failReg=0;bus.wire.fate=Fate::LostBefore;
+    auto count=bus.box.submit(MailboxRequest::Kind::Count,0,0x0000,0,2);
+    bus.run(count);assert(count->status==MailboxStatus::Success && count->value==2);
+  }
+}
+void aSlaveOffTheBusDoesNotHoldTheQueue(){
+  Cycles bus;bus.wire.badWkc=true;
+  // For an ESC register no answer is the answer.
+  auto al=bus.box.submit(MailboxRequest::Kind::Register,1,0x0130,0,6);
+  assert(bus.run(al)==2 && al->status==MailboxStatus::TransportError);
+  const auto begin=bus.now;
+  assert(bus.set(5)==MailboxStatus::TransportError && bus.now-begin<AsyncMailbox::kTimeout/10);
+  // Nothing was sent, so its outcome is known.
+  bus.wire.badWkc=false;assert(bus.set(5)==MailboxStatus::Success);
+  // Gone with the request, its outcome is not.
+  auto write=bus.box.submit(MailboxRequest::Kind::Write,1,0x34c6,1,4,6);
+  while(bus.wire.requests<2){bus.box.tick(bus.now);bus.now+=std::chrono::milliseconds(2);}
+  bus.wire.badWkc=true;bus.run(write);assert(write->status==MailboxStatus::TransportError);
+  bus.wire.badWkc=false;assert(bus.set(7)==MailboxStatus::Unavailable);
+}
 int main(){
   Wire wire;AsyncMailbox box(wire);box.enable(2);
   auto write=box.submit(MailboxRequest::Kind::Write,1,0x34c6,1,4,0x12345678);
@@ -145,6 +235,8 @@ int main(){
   assert(box.submit(MailboxRequest::Kind::Count,1,0x0000,0,2)->status==MailboxStatus::Unavailable);
   assert(box.submit(MailboxRequest::Kind::Read,0,0x603f,0,2)->status==MailboxStatus::Unavailable);
   box.disable();
+  aLostDatagramEndsNoTransfer();
+  aSlaveOffTheBusDoesNotHoldTheQueue();
 }
 
 #endif

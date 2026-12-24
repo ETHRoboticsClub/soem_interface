@@ -64,6 +64,9 @@ class MailboxTransport {
 // Expedited CoE only (1..4-byte objects); segmented/complete-access startup
 // configuration remains synchronous outside OP. Per tick at most one network
 // poll and one datagram start.
+// A datagram whose frame is lost, or that the slave does not answer, is sent again where that
+// cannot do harm (resume()). An ESC register read whose frame comes back unanswered is not:
+// that is its result, a slave off the bus.
 class AsyncMailbox {
  public:
   using Clock = std::chrono::steady_clock;
@@ -108,14 +111,21 @@ class AsyncMailbox {
     if (inFlight_) {
       if (now - started_ >= kTimeout) { finish(MailboxStatus::Timeout, sentMailbox_); return; }
       const int result = transport_.poll(buffer_.data());
-      if (result < 0) return;
+      const bool lost = result < 0;
+      // The bus core repeats an AL control write itself.
+      if (lost && (now - datagramStarted_ < kFrameTimeout || active_->kind == MailboxRequest::Kind::RegisterWrite)) return;
       inFlight_ = false;
-      if (phase_ == Phase::Count) {
+      if (lost) {
+        transport_.cancel();
+        resume(false);
+      } else if (phase_ == Phase::Count) {
         active_->value = static_cast<uint32_t>(result);
         finish(MailboxStatus::Success);
       } else if (result != 1) {
-        finish(MailboxStatus::TransportError, sentMailbox_);
+        resume(result == 0);
+        if (!isCoe(active_->kind) || ++unanswered_ >= kUnansweredLimit) finish(MailboxStatus::TransportError, sentMailbox_);
       } else {
+        unanswered_ = 0;
         switch (phase_) {
           case Phase::DrainStatus: phase_ = (buffer_[0] & 8) ? Phase::Drain : Phase::SendStatus; break;
           case Phase::Drain: phase_ = Phase::DrainStatus; break;
@@ -153,6 +163,7 @@ class AsyncMailbox {
       }
     }
     if (now - started_ >= kTimeout) { finish(MailboxStatus::Timeout, sentMailbox_); return; }
+    datagramStarted_ = now;
     if (phase_ == Phase::Count) {
       inFlight_ = transport_.startCount(active_->index);
       if (!inFlight_) finish(MailboxStatus::TransportError);
@@ -167,7 +178,7 @@ class AsyncMailbox {
       case Phase::SendStatus: reg = 0x0805; break; // SM0 status
       case Phase::Send:
         reg = endpoint_.writeOffset; size = endpoint_.writeSize; write = true;
-        counter_ = transport_.nextCounter(active_->slave);
+        if (counter_ == 0) counter_ = transport_.nextCounter(active_->slave);
         put16(0, 10); buffer_[5] = 3 | (counter_ << 4); put16(6, 0x2000);
         buffer_[8] = active_->kind == MailboxRequest::Kind::Read ? 0x40 : 0x23 | ((4 - active_->size) << 2);
         put16(9, active_->index); buffer_[11] = active_->subindex;
@@ -183,17 +194,39 @@ class AsyncMailbox {
     }
     inFlight_ = transport_.start(active_->slave, reg, write, buffer_.data(), size);
     if (inFlight_ && phase_ == Phase::Send) sentMailbox_ = true;
-    if (!inFlight_) finish(MailboxStatus::TransportError, sentMailbox_);
+    // Not sent: the same datagram again on the next tick.
+    if (!inFlight_ && (!isCoe(active_->kind) || ++unanswered_ >= kUnansweredLimit)) finish(MailboxStatus::TransportError, sentMailbox_);
   }
 
  private:
   enum class Phase { DrainStatus, Drain, SendStatus, Send, ReceiveStatus, Receive, Register, Count };
+  // A frame is back within a cycle; one still out by then is lost. Long enough that a segment
+  // that only stalled, as a simulated one does, answers first.
+  static constexpr auto kFrameTimeout = std::chrono::milliseconds(100);
+  // Datagrams in a row a slave leaves unanswered before a CoE transfer gives it up as off the
+  // bus. Not kTimeout: the AL sweep that tells the core which slave left waits in this queue.
+  static constexpr int kUnansweredLimit = 10;
   static bool isCoe(MailboxRequest::Kind kind) {
     return kind == MailboxRequest::Kind::Read || kind == MailboxRequest::Kind::Write;
   }
   void put16(size_t at, uint16_t value) { buffer_[at] = value; buffer_[at+1] = value >> 8; }
   uint16_t get16(size_t at) const { return buffer_[at] | (uint16_t(buffer_[at+1]) << 8); }
   uint32_t get32(size_t at) const { return get16(at) | (uint32_t(get16(at+2)) << 16); }
+  // Where the transfer goes on after a datagram without an answer. `refused`: the frame came
+  // back with a working counter of 0, so the slave did not act on it. Otherwise it may have.
+  void resume(bool refused) {
+    switch (phase_) {
+      case Phase::Drain: phase_ = Phase::DrainStatus; break;
+      case Phase::Send:
+        // Refused, the request goes out again with the same counter. Otherwise it does not: a
+        // slave that has it might run it twice, or leave the repeat in SM0. The reply tells.
+        if (refused) sentMailbox_ = false;
+        phase_ = refused ? Phase::SendStatus : Phase::ReceiveStatus;
+        break;
+      case Phase::Receive: phase_ = Phase::ReceiveStatus; break; // SM1 tells if it still has the reply
+      default: break; // a register read: harmless twice
+    }
+  }
   void consume() {
     // Ignore unrelated mailbox traffic, including emergencies, without extending
     // the transaction deadline or mistaking a previous reply for this operation.
@@ -224,6 +257,7 @@ class AsyncMailbox {
     if (poison && active_->slave != 0) poisoned_[active_->slave] = true;
     active_->status.store(status, std::memory_order_release);
     active_.reset(); inFlight_ = false; sentMailbox_ = false;
+    counter_ = 0; unanswered_ = 0;
   }
   void cancelLocked() {
     if (active_) finish(MailboxStatus::Cancelled, sentMailbox_);
@@ -236,10 +270,11 @@ class AsyncMailbox {
   std::vector<bool> poisoned_;
   bool enabled_{false}, inFlight_{false}, sentMailbox_{false};
   MailboxRequest::Ptr active_;
-  Clock::time_point started_;
+  Clock::time_point started_, datagramStarted_;
   Phase phase_{Phase::DrainStatus};
   MailboxEndpoint endpoint_{};
-  uint8_t counter_{0};
+  uint8_t counter_{0}; // of the active request; 0 until it is first sent
+  int unanswered_{0};
   std::array<uint8_t, kMaxMailbox> buffer_{};
 };
 } // namespace soem_interface_rsl
