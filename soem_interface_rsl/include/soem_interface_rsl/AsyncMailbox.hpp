@@ -94,7 +94,7 @@ class AsyncMailbox {
     auto request = std::make_shared<MailboxRequest>(kind, slave, index, sub, size, value);
     std::lock_guard<std::mutex> lock(mutex_);
     const bool count = kind == MailboxRequest::Kind::Count;
-    if (!enabled_ || (slave == 0) != count || slave >= poisoned_.size() || (isCoe(kind) && poisoned_[slave]) || queue_.size() >= kQueueCapacity) {
+    if (!enabled_ || (slave == 0) != count || slave >= poisoned_.size() || (kind == MailboxRequest::Kind::Write && poisoned_[slave]) || queue_.size() >= kQueueCapacity) {
       request->status = MailboxStatus::Unavailable;
     } else if (size == 0 || size > (isCoe(kind) || kind == MailboxRequest::Kind::RegisterWrite ? 4 : 32)) {
       request->status = MailboxStatus::Invalid;
@@ -148,7 +148,7 @@ class AsyncMailbox {
       active_ = queue_.front();
       started_ = now;
       queue_.pop_front();
-      if (isCoe(active_->kind) && poisoned_[active_->slave]) { finish(MailboxStatus::Unavailable); return; }
+      if (active_->kind == MailboxRequest::Kind::Write && poisoned_[active_->slave]) { finish(MailboxStatus::Unavailable); return; }
       if (active_->kind == MailboxRequest::Kind::Count) {
         phase_ = Phase::Count;
       } else {
@@ -254,7 +254,10 @@ class AsyncMailbox {
   }
   void finish(MailboxStatus status, bool poison = false) {
     transport_.cancel();
-    if (poison && active_->slave != 0) poisoned_[active_->slave] = true;
+    // An answered request went into an empty SM0, and a slave serves its mailbox in order: every
+    // earlier request is finished or never arrived.
+    const bool answered = isCoe(active_->kind) && (status == MailboxStatus::Success || status == MailboxStatus::Abort);
+    if (active_->slave != 0 && (poison || answered)) poisoned_[active_->slave] = poison;
     active_->status.store(status, std::memory_order_release);
     active_.reset(); inFlight_ = false; sentMailbox_ = false;
     counter_ = 0; unanswered_ = 0;
@@ -267,7 +270,7 @@ class AsyncMailbox {
   MailboxTransport& transport_;
   std::mutex mutex_;
   std::deque<MailboxRequest::Ptr> queue_;
-  std::vector<bool> poisoned_;
+  std::vector<bool> poisoned_; // a request's outcome is unknown: no write until a read is answered
   bool enabled_{false}, inFlight_{false}, sentMailbox_{false};
   MailboxRequest::Ptr active_;
   Clock::time_point started_, datagramStarted_;

@@ -139,6 +139,21 @@ void aLostDatagramEndsNoTransfer(){
     bus.run(count);assert(count->status==MailboxStatus::Success && count->value==2);
   }
 }
+void anUnknownOutcomeHoldsWritesUntilAReadIsAnswered(){
+  // The request is lost before the slave, or its reply after it.
+  for(const uint16_t reg : {0x1000,0x1100}){
+    Cycles bus;bus.wire.failReg=reg;
+    bus.wire.fate=reg==0x1000?Fate::LostBefore:Fate::LostAfter;
+    assert(bus.set(5)==MailboxStatus::Timeout && bus.wire.requests==(reg==0x1000?0:1));
+    assert(bus.set(6)==MailboxStatus::Unavailable && bus.set(6,2)==MailboxStatus::Success);
+    // A read without a valid answer proves nothing.
+    bus.wire.badWkc=true;assert(bus.get()->status==MailboxStatus::TransportError);bus.wire.badWkc=false;
+    bus.wire.badSize=true;assert(bus.get()->status==MailboxStatus::Invalid);bus.wire.badSize=false;
+    assert(bus.set(7)==MailboxStatus::Unavailable);
+    assert(bus.get()->status==MailboxStatus::Success);
+    assert(bus.set(8)==MailboxStatus::Success && bus.object()==8);
+  }
+}
 void aSlaveOffTheBusDoesNotHoldTheQueue(){
   Cycles bus;bus.wire.badWkc=true;
   // For an ESC register no answer is the answer.
@@ -198,6 +213,7 @@ int main(){
   assert(pdoCycles==200 && missing->status==MailboxStatus::Pending);
   box.tick(AsyncMailbox::Clock::now()+std::chrono::seconds(1));
   assert(missing->status==MailboxStatus::Timeout && !wire.flight);
+  // Only writes are held back.
   auto unsafeRetry=box.submit(MailboxRequest::Kind::Write,1,0x34c6,1,4,100);
   assert(unsafeRetry->status==MailboxStatus::Unavailable);
   wire.frozen=false;wire.pending=false;
@@ -221,7 +237,7 @@ int main(){
   box.disable();assert(box.submit(MailboxRequest::Kind::Read,2,0x603f,0,2)->status==MailboxStatus::Unavailable);
   box.enable(2);auto cancelled=box.submit(MailboxRequest::Kind::Read,2,0x603f,0,2);box.tick();box.disable();
   assert(cancelled->status==MailboxStatus::Cancelled && !wire.flight);
-  box.enable(2);assert(box.submit(MailboxRequest::Kind::Read,1,0x603f,0,2)->status==MailboxStatus::Unavailable);
+  box.enable(2);assert(box.submit(MailboxRequest::Kind::Write,1,0x603f,0,2)->status==MailboxStatus::Unavailable);
   assert(box.submit(MailboxRequest::Kind::Read,2,0x603f,0,8)->status==MailboxStatus::Invalid);
   for(size_t i=0;i<AsyncMailbox::kQueueCapacity;++i)assert(box.submit(MailboxRequest::Kind::Read,2,0x603f,0,2)->status==MailboxStatus::Pending);
   assert(box.submit(MailboxRequest::Kind::Read,2,0x603f,0,2)->status==MailboxStatus::Unavailable);
@@ -236,6 +252,7 @@ int main(){
   assert(box.submit(MailboxRequest::Kind::Read,0,0x603f,0,2)->status==MailboxStatus::Unavailable);
   box.disable();
   aLostDatagramEndsNoTransfer();
+  anUnknownOutcomeHoldsWritesUntilAReadIsAnswered();
   aSlaveOffTheBusDoesNotHoldTheQueue();
 }
 
