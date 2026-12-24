@@ -18,8 +18,9 @@ struct Wire : MailboxTransport {
   std::map<std::pair<uint16_t,uint8_t>,uint32_t> objects;
   // The fate of the datagram to `failReg` after `failAfter` more of them.
   Fate fate=Fate::Answered;uint16_t failReg=0;int failAfter=0;
-  bool gone=false,refuseStart=false;
+  bool gone=false,refuseStart=false,repeats=true,replied=false;
   int requests=0;               // mailbox requests the slave took
+  uint8_t activation=1,pdi=0;   // SM1's: bit 1 is the repeat request, and its acknowledge
   MailboxEndpoint endpoint(uint16_t) const override {return {0x1000,128,0x1100,128};}
   uint8_t nextCounter(uint16_t) override {count=count%7+1;return count;}
   bool start(uint16_t, uint16_t r, bool w, const uint8_t* data,uint16_t n) override {
@@ -47,10 +48,15 @@ struct Wire : MailboxTransport {
   }
   int serve(uint8_t* data) {
     std::fill_n(data,size,0);
-    if(reg==0x080d)data[0]=pending?8:0;
+    if(reg==0x080d && write){
+      assert(size==2 && (tx[1]&1)); // the mailbox stays enabled
+      if(repeats && ((tx[1]^activation)&2)){pdi^=2;pending=pending||replied;}
+      activation=tx[1];
+    }else if(reg==0x080d){data[0]=pending?8:0;if(size>1)data[1]=activation;}
+    else if(reg==0x080f)data[0]=pdi;
     else if(reg==0x1000){
       if(pending)return 0;
-      ++requests;
+      ++requests;replied=false;
       assert(write && tx[0]==10 && tx[5]==(3|(count<<4)) && tx[7]==0x20);
       object=tx[9]|(uint16_t(tx[10])<<8);sub=tx[11];upload=tx[8]==0x40;
       if(!upload){
@@ -62,7 +68,7 @@ struct Wire : MailboxTransport {
       pending=true;
     }else if(reg==0x1100){
       if(!pending)return 0;
-      pending=false;
+      pending=false;replied=true;
       data[0]=10;data[5]=3|(count<<4);data[7]=0x30;
       data[8]=abort?0x80:(upload?(object==0x603f?0x4b:0x43):0x60);
       if(badSize)data[8]=0x4f;
@@ -112,12 +118,20 @@ void aLostDatagramEndsNoTransfer(){
   struct Case{uint16_t reg;int after;};
   for(const Case c : {Case{kSm1Status,0},Case{kSm0Status,0},Case{kSm1Status,1},Case{kReply,0}})
     for(const Fate fate : {Fate::Refused,Fate::LostBefore,Fate::LostAfter}){
-      if(c.reg==kReply && fate==Fate::LostAfter)continue; // the slave has given its reply away
       Cycles bus;bus.wire.failReg=c.reg;bus.wire.failAfter=c.after;bus.wire.fate=fate;
       assert(bus.set(5)==MailboxStatus::Success && bus.object()==5 && bus.wire.requests==1);
       assert(bus.wire.fate==Fate::Answered);
       assert(bus.set(6)==MailboxStatus::Success && bus.object()==6);
     }
+  // The repeat request is lost as well as the reply.
+  {
+    Cycles bus;bus.wire.failReg=kReply;bus.wire.fate=Fate::LostAfter;
+    auto write=bus.box.submit(MailboxRequest::Kind::Write,1,0x34c6,1,4,5);
+    while(bus.wire.fate!=Fate::Answered){bus.box.tick(bus.now);bus.now+=std::chrono::milliseconds(2);}
+    bus.wire.failReg=kSm1Status;bus.wire.failAfter=1;bus.wire.fate=Fate::LostAfter;
+    bus.run(write);assert(write->status==MailboxStatus::Success && bus.wire.requests==1);
+    assert(bus.wire.fate==Fate::Answered);
+  }
   // The request is sent again only when the slave refused it, and with the same counter.
   for(const Fate fate : {Fate::Refused,Fate::LostAfter}){
     Cycles bus;bus.wire.failReg=kRequest;bus.wire.fate=fate;
@@ -140,9 +154,9 @@ void aLostDatagramEndsNoTransfer(){
   }
 }
 void anUnknownOutcomeHoldsWritesUntilAReadIsAnswered(){
-  // The request is lost before the slave, or its reply after it.
+  // The request is lost before the slave, or its reply is and the slave cannot repeat it.
   for(const uint16_t reg : {0x1000,0x1100}){
-    Cycles bus;bus.wire.failReg=reg;
+    Cycles bus;bus.wire.repeats=false;bus.wire.failReg=reg;
     bus.wire.fate=reg==0x1000?Fate::LostBefore:Fate::LostAfter;
     assert(bus.set(5)==MailboxStatus::Timeout && bus.wire.requests==(reg==0x1000?0:1));
     assert(bus.set(6)==MailboxStatus::Unavailable && bus.set(6,2)==MailboxStatus::Success);

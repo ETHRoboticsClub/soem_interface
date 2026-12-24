@@ -133,6 +133,9 @@ class AsyncMailbox {
           case Phase::Send: phase_ = Phase::ReceiveStatus; break;
           case Phase::ReceiveStatus: if (buffer_[0] & 8) phase_ = Phase::Receive; break;
           case Phase::Receive: consume(); break;
+          case Phase::RepeatRead: sm1_ = get16(0) ^ 0x0200; phase_ = Phase::Repeat; break;
+          case Phase::Repeat: phase_ = Phase::RepeatAck; break;
+          case Phase::RepeatAck: if (!((buffer_[0] ^ (sm1_ >> 8)) & 2)) phase_ = Phase::ReceiveStatus; break;
           case Phase::Register:
             if (active_->kind == MailboxRequest::Kind::Register)
               std::copy_n(buffer_.begin(), active_->size, active_->registers.begin());
@@ -190,6 +193,9 @@ class AsyncMailbox {
         if (write)
           for (unsigned i = 0; i < size; ++i) buffer_[i] = active_->writeValue >> (8 * i);
         break;
+      case Phase::RepeatRead: reg = 0x080d; size = 2; break; // SM1 status and activation
+      case Phase::Repeat: reg = 0x080d; size = 2; write = true; put16(0, sm1_); break;
+      case Phase::RepeatAck: reg = 0x080f; break; // SM1 PDI control
       case Phase::Count: break;
     }
     inFlight_ = transport_.start(active_->slave, reg, write, buffer_.data(), size);
@@ -199,7 +205,7 @@ class AsyncMailbox {
   }
 
  private:
-  enum class Phase { DrainStatus, Drain, SendStatus, Send, ReceiveStatus, Receive, Register, Count };
+  enum class Phase { DrainStatus, Drain, SendStatus, Send, ReceiveStatus, Receive, RepeatRead, Repeat, RepeatAck, Register, Count };
   // A frame is back within a cycle; one still out by then is lost. Long enough that a segment
   // that only stalled, as a simulated one does, answers first.
   static constexpr auto kFrameTimeout = std::chrono::milliseconds(100);
@@ -223,8 +229,12 @@ class AsyncMailbox {
         if (refused) sentMailbox_ = false;
         phase_ = refused ? Phase::SendStatus : Phase::ReceiveStatus;
         break;
-      case Phase::Receive: phase_ = Phase::ReceiveStatus; break; // SM1 tells if it still has the reply
-      default: break; // a register read: harmless twice
+      case Phase::Receive:
+        // Refused, the reply is still in SM1. Otherwise the slave may have given it away: toggle
+        // SM1's repeat request and wait for the slave's acknowledge, as SOEM's ecx_mbxreceive.
+        phase_ = refused ? Phase::ReceiveStatus : Phase::RepeatRead;
+        break;
+      default: break; // a register read, or the same repeat request: harmless twice
     }
   }
   void consume() {
@@ -277,6 +287,7 @@ class AsyncMailbox {
   Phase phase_{Phase::DrainStatus};
   MailboxEndpoint endpoint_{};
   uint8_t counter_{0}; // of the active request; 0 until it is first sent
+  uint16_t sm1_{0};    // SM1 status and activation with the repeat request toggled
   int unanswered_{0};
   std::array<uint8_t, kMaxMailbox> buffer_{};
 };
