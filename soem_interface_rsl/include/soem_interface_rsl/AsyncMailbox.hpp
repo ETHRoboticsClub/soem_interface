@@ -38,6 +38,8 @@ struct MailboxRequest {
   const uint8_t subindex, size;
   const uint32_t writeValue;
   std::atomic<MailboxStatus> status{MailboxStatus::Pending};
+  // Set by a submitter that waits no longer: a request still queued is then never sent.
+  std::atomic<bool> abandoned{false};
   // Published by the release store to status; read only after an acquire load.
   uint32_t value{0}, abortCode{0};
   std::array<uint8_t, 32> registers{};
@@ -151,6 +153,7 @@ class AsyncMailbox {
       active_ = queue_.front();
       started_ = now;
       queue_.pop_front();
+      if (active_->abandoned) { finish(MailboxStatus::Cancelled); return; }
       if (active_->kind == MailboxRequest::Kind::Write && poisoned_[active_->slave]) { finish(MailboxStatus::Unavailable); return; }
       if (active_->kind == MailboxRequest::Kind::Count) {
         phase_ = Phase::Count;
