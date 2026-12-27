@@ -310,6 +310,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     // Reset working counter too low counter.
     workingCounterTooLowCounter_ = 0;
     previousWkc_ = wkc_;
+    exchangedSinceAl_.fill(true);
     reportWorkingCounter(expectedWorkingCounter);
 
     //! Each slave attached to this bus reads its data to the buffer.
@@ -456,13 +457,13 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
           const AlStatus observed{static_cast<uint16_t>(data[0] | (uint16_t(data[1]) << 8)),
                                   static_cast<uint16_t>(data[4] | (uint16_t(data[5]) << 8))};
           transport_->recordAlStatus(address, observed);
-          observedAL_[address].store(uint32_t(observed.state) | (uint32_t(observed.code) << 16));
+          observe(address, uint32_t(observed.state) | (uint32_t(observed.code) << 16));
         } else {
           // No answer is an observation: the slave is off the bus (Timeout,
           // TransportError). A cancelled or unavailable read says nothing.
           transport_->recordAlStatus(address, {EC_STATE_NONE, transport_->alStatus(address).code});
           const bool silent = status == MailboxStatus::Timeout || status == MailboxStatus::TransportError;
-          observedAL_[address].store(silent ? uint32_t(EC_STATE_NONE) : kUnobservedAL);
+          observe(address, silent ? uint32_t(EC_STATE_NONE) : kUnobservedAL);
         }
         diagnosticSlave_ = (diagnosticSlave_ + 1) % slaves_.size();
         ++alReads_;
@@ -558,10 +559,21 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     sweepEvidence_ = false;
   }
 
+  void observe(uint16_t address, uint32_t status) {
+    observedAL_[address].store(status);
+    exchangedSinceAl_[address] = false;
+  }
+
+  // What a slave's process data is judged by: its last AL answer, unless a full exchange
+  // since then showed it back.
+  uint32_t judgedAl(uint16_t address) const {
+    return exchangedSinceAl_[address] ? kUnobservedAL : observedAL_[address].load();
+  }
+
   // A slave exchanges process data in SAFE-OP and OP; one the sweep has not
   // observed is assumed to.
   bool exchanging(uint16_t address) const {
-    const uint32_t observed = observedAL_[address].load();
+    const uint32_t observed = judgedAl(address);
     if (observed == kUnobservedAL) return true;
     const uint16_t state = observed & 0x0f;
     return state == EC_STATE_SAFE_OP || state == EC_STATE_OPERATIONAL;
@@ -575,7 +587,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     for (const auto& slave : slaves_) {
       const auto address = static_cast<uint16_t>(slave->getAddress());
       if (!exchanging(address)) continue;
-      const uint32_t observed = observedAL_[address].load();
+      const uint32_t observed = judgedAl(address);
       const bool takesOutputs = observed == kUnobservedAL || (observed & 0x0f) == EC_STATE_OPERATIONAL;
       wkc += (takesOutputs && transport_->outputs(address).size > 0 ? 2 : 0) +
              (transport_->inputs(address).size > 0 ? 1 : 0);
@@ -615,7 +627,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
         return;
       }
       transport_->recordAlStatus(slave, observed);
-      observedAL_[slave].store(uint32_t(observed.state) | (uint32_t(observed.code) << 16));
+      observe(slave, uint32_t(observed.state) | (uint32_t(observed.code) << 16));
       if ((observed.state & 0x0f) != EC_STATE_SAFE_OP || now >= operationalWanted_[slave]) {
         if (observed.state == EC_STATE_OPERATIONAL)
           MELO_WARN_STREAM("[soem_interface_rsl::" << getName() << "] Slave " << slaves_[slave - 1]->getName()
@@ -998,6 +1010,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       else mailbox_.disable();
       diagnosticRequest_.reset();
       for (auto& status : observedAL_) status.store(kUnobservedAL);
+      exchangedSinceAl_.fill(false);
       previousWkc_.reset();
       diagnosticSlave_ = 0;
       diagnosticSweep_ = sweepDue_ = false;
@@ -1223,6 +1236,8 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   bool diagnosticSweep_{false}, diagnosticCounters_{false};
   static constexpr uint32_t kUnobservedAL = 0xffffffff;
   std::array<std::atomic<uint32_t>, EC_MAXSLAVE> observedAL_{};
+  // Per slave address: took part in a full exchange since its last AL answer.
+  std::array<bool, EC_MAXSLAVE> exchangedSinceAl_{};
   std::optional<int> previousWkc_;
   bool sweepDue_{false}; // the counter changed after the running sweep's last round
   static constexpr size_t kMaxSweepRounds = 4;

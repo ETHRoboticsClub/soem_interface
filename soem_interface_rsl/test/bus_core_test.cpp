@@ -1023,3 +1023,16 @@ TEST(BusCore, ACounterThatNeverSettlesStarvesNeitherTheSlaveCountNorAnSdo) {
   while (!std::count(s.log.events.begin(), s.log.events.end(), first) && ++waited < 10);
   EXPECT_LE(waited, 1) << "an SDO waits for one AL read at most";
 }
+
+TEST(BusCore, AReturnedSlavesOldSilenceDoesNotExplainAnothersLoss) {
+  Segment s;
+  s.run();
+  s.put(20, kNone);
+  ASSERT_LE(s.cyclesWithheld({20}), Segment::kRound);
+  s.put(20, kOp);
+  s.cycle();
+  ASSERT_EQ(s.delivered.size(), size_t(Segment::kSlaves)) << "a full exchange";
+  // The counter misses as much as with slave 20 silent, but it is slave 4's.
+  s.put(4, kNone);
+  EXPECT_LE(s.cyclesWithheld({4}), Segment::kRound);
+}
