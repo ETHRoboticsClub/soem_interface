@@ -178,6 +178,8 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       operationalWanted_.assign(slaves_.size() + 1, {});
       sweepCounters_.assign(slaves_.size(), {});
       sweepCountersRead_.assign(slaves_.size(), false);
+      alDue_.assign(slaves_.size(), false);
+      suspects_.assign(slaves_.size(), false);
       recordedCounters_.assign(slaves_.size(), {});
       nSlaves_ = slaves_.size();
       initlialized_ = true;
@@ -309,6 +311,11 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     }
     // Reset working counter too low counter.
     workingCounterTooLowCounter_ = 0;
+    // A slave recorded silent is back.
+    if (wkc_ != previousWkc_ && std::any_of(slaves_.begin(), slaves_.end(), [this](const auto& slave) {
+          return observedAL_[static_cast<uint16_t>(slave->getAddress())].load() == EC_STATE_NONE;
+        }))
+      requestSweep();
     previousWkc_ = wkc_;
     exchangedSinceAl_.fill(true);
     reportWorkingCounter(expectedWorkingCounter);
@@ -465,9 +472,14 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
           const bool silent = status == MailboxStatus::Timeout || status == MailboxStatus::TransportError;
           observe(address, silent ? uint32_t(EC_STATE_NONE) : kUnobservedAL);
         }
-        diagnosticSlave_ = (diagnosticSlave_ + 1) % slaves_.size();
+        if (observedAL_[address].load() == EC_STATE_NONE) suspects_[diagnosticSlave_] = true;
         ++alReads_;
-        --alReadsLeft_;
+        // An answer from before the counter's last change leaves the slave due.
+        if (!readBeforeChange_ && alDue_[diagnosticSlave_]) {
+          alDue_[diagnosticSlave_] = false;
+          --alReadsLeft_;
+        }
+        readBeforeChange_ = false;
       } else {
         if (status == MailboxStatus::Success) {
           const auto& raw = diagnosticRequest_->registers;
@@ -485,23 +497,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       }
       diagnosticRequest_.reset();
     }
-    if (diagnosticSweep_ && !slaves_.empty()) {
-      if (alReadsLeft_ > 0) {
-        submitDiagnostic(diagnosticSlave_, ECT_REG_ALSTAT, 6);
-      } else {
-        if (evidencePending_ && counterSlave_ == 0) {
-          sweepEvidence_ = true;
-          evidencePending_ = false;
-        }
-        const bool counters = diagnosticCounters_ || sweepEvidence_;
-        // A slave that did not answer its AL read would only time out again.
-        while (counters && counterSlave_ < slaves_.size() && !answeredAl(counterSlave_)) ++counterSlave_;
-        if (counters && counterSlave_ < slaves_.size())
-          submitDiagnostic(counterSlave_, kEscCountersBase, kEscCountersSpan);
-        else
-          endSweep();
-      }
-    }
+    if (diagnosticSweep_ && !slaves_.empty()) serviceSweep();
     serviceSlaveCount();
   }
 
@@ -511,24 +507,76 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     diagnosticSweep_ = true;
     sweepDue_ = false;
     alReads_ = 0;
-    alReadsLeft_ = slaves_.size();
     counterSlave_ = 0;
     std::fill(sweepCountersRead_.begin(), sweepCountersRead_.end(), false);
+    dueEverySlave();
   }
 
-  // The working counter fell, or changed while short. A running sweep may have read the slave
-  // behind the change before it, so it goes on until every slave was read after it. The rounds
-  // are bounded: the slave count and the drop evidence wait for the sweep's end.
+  void dueEverySlave() {
+    std::fill(alDue_.begin(), alDue_.end(), true);
+    alReadsLeft_ = slaves_.size();
+    readBeforeChange_ = diagnosticRequest_ && diagnosticRequest_->index == ECT_REG_ALSTAT;
+  }
+
+  // The working counter fell, or changed while short: the slave behind it may have been read
+  // before the change, so every slave is read after it.
   void requestSweep() {
-    if (!diagnosticSweep_) {
-      startSweep();
+    if (diagnosticSweep_) dueEverySlave();
+    else startSweep();
+  }
+
+  void serviceSweep() {
+    if (evidencePending_ && counterSlave_ == 0) {
+      sweepEvidence_ = true;
+      evidencePending_ = false;
+    }
+    // A counter that never settles keeps every slave due. After enough reads the error counters
+    // take every other turn and the sweep ends, for the slave count and the drop evidence.
+    const bool overdue = alReads_ >= kMaxSweepRounds * slaves_.size();
+    if (alReadsLeft_ > 0 && !(overdue && alReads_ % 2 == 0)) {
+      diagnosticSlave_ = nextAlRead();
+      submitDiagnostic(diagnosticSlave_, ECT_REG_ALSTAT, 6);
       return;
     }
-    const size_t inFlight = diagnosticRequest_ && diagnosticRequest_->index == ECT_REG_ALSTAT ? 1 : 0;
-    if (alReads_ < kMaxSweepRounds * slaves_.size())
-      alReadsLeft_ = slaves_.size() + inFlight;
-    else
-      sweepDue_ = true;
+    // A slave that did not answer its AL read would only time out again.
+    const bool counters = diagnosticCounters_ || sweepEvidence_;
+    while (counters && counterSlave_ < slaves_.size() && !answeredAl(counterSlave_)) ++counterSlave_;
+    if (counters && counterSlave_ < slaves_.size()) {
+      if (overdue) ++alReads_;
+      submitDiagnostic(counterSlave_, kEscCountersBase, kEscCountersSpan);
+      return;
+    }
+    const bool cut = alReadsLeft_ > 0;
+    endSweep();
+    sweepDue_ = cut;
+  }
+
+  // Slaves once seen silent come first, taking turns with the round over the others. Whose turn
+  // it is follows no period, or a flapping slave could stay in step with its reads and be
+  // recorded wrong each time.
+  size_t nextAlRead() {
+    turn_ ^= turn_ << 13;
+    turn_ ^= turn_ >> 17;
+    turn_ ^= turn_ << 5;
+    if (turn_ & 1) {
+      const size_t suspect = nextDue(suspectCursor_, true);
+      if (suspect < slaves_.size()) {
+        suspectCursor_ = suspect + 1;
+        return suspect;
+      }
+    }
+    const size_t slave = nextDue(roundCursor_, false);
+    roundCursor_ = slave + 1;
+    return slave;
+  }
+
+  // The first slave due from `first` on, wrapping; the number of slaves if none is.
+  size_t nextDue(size_t first, bool suspectsOnly) const {
+    for (size_t step = 0; step < slaves_.size(); ++step) {
+      const size_t i = (first + step) % slaves_.size();
+      if (alDue_[i] && (!suspectsOnly || suspects_[i])) return i;
+    }
+    return slaves_.size();
   }
 
   // Goes out in this cycle if the wire is free, so a sweep takes one cycle per slave.
@@ -544,7 +592,6 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   }
 
   void endSweep() {
-    diagnosticSlave_ = 0;
     diagnosticSweep_ = false;
     busDiagnosisLog_.ecatApplicationLayerStatus = EC_STATE_OPERATIONAL;
     for (const auto& device : slaves_) {
@@ -1012,7 +1059,8 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       for (auto& status : observedAL_) status.store(kUnobservedAL);
       exchangedSinceAl_.fill(false);
       previousWkc_.reset();
-      diagnosticSlave_ = 0;
+      std::fill(suspects_.begin(), suspects_.end(), false);
+      roundCursor_ = suspectCursor_ = 0;
       diagnosticSweep_ = sweepDue_ = false;
       sweepEvidence_ = evidencePending_ = false;
       countRequest_.reset();
@@ -1239,10 +1287,14 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   // Per slave address: took part in a full exchange since its last AL answer.
   std::array<bool, EC_MAXSLAVE> exchangedSinceAl_{};
   std::optional<int> previousWkc_;
-  bool sweepDue_{false}; // the counter changed after the running sweep's last round
+  bool sweepDue_{false}; // the last sweep ended with slaves due
   static constexpr size_t kMaxSweepRounds = 4;
   size_t alReads_{0}, alReadsLeft_{0};
-  size_t diagnosticSlave_{0}, counterSlave_{0}; // the slave read next
+  // Per slave index: to be read since the counter's last change; seen silent since OP.
+  std::vector<bool> alDue_, suspects_;
+  bool readBeforeChange_{false}; // the AL read in flight
+  uint32_t turn_{1};             // xorshift state, never 0
+  size_t diagnosticSlave_{0}, counterSlave_{0}, roundCursor_{0}, suspectCursor_{0};
   MailboxRequest::Ptr diagnosticRequest_;
   std::chrono::time_point<std::chrono::high_resolution_clock> lastSweepEnd_{};
   MailboxRequest::Ptr countRequest_;

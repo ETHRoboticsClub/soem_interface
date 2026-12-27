@@ -45,6 +45,9 @@ struct ScriptedMailbox final : MailboxTransport {
   std::set<uint16_t> silent; // stations that answer no addressed datagram
   bool answered{false};      // the datagram in flight passed its station before that fell silent
   int answering{0};          // slaves answering a broadcast
+  bool coe{false};           // answers expedited SDO reads
+  bool sdoReply{false};      // SM1 holds a reply
+  std::array<uint8_t, 3> sdoObject{};
   MailboxEndpoint endpoint(uint16_t) const override { return {0x1000, 128, 0x1100, 128}; }
   uint8_t nextCounter(uint16_t) override {
     count = count % 7 + 1;
@@ -56,6 +59,8 @@ struct ScriptedMailbox final : MailboxTransport {
     reg = r;
     size = n;
     answered = !silent.count(s);
+    if (coe && r == 0x1000)
+      std::copy_n(data + 9, 3, sdoObject.begin());
     log.add("mbx:start:" + std::to_string(s) + ":" + std::to_string(r));
     if (write && r == 0x0120 && !silent.count(s)) {
       const uint16_t control = static_cast<uint16_t>(data[0] | (data[1] << 8));
@@ -92,6 +97,22 @@ struct ScriptedMailbox final : MailboxTransport {
     }
     if (!answered)
       return 0;
+    if (coe && (reg == 0x080d || reg == 0x0805 || reg == 0x1000 || reg == 0x1100)) {
+      std::fill_n(data, size, 0);
+      if (reg == 0x080d) {
+        data[0] = sdoReply ? 8 : 0;
+      } else if (reg == 0x1000) {
+        sdoReply = true;
+      } else if (reg == 0x1100) {
+        sdoReply = false;
+        data[0] = 10;
+        data[5] = static_cast<uint8_t>(3 | (count << 4));
+        data[7] = 0x30;
+        data[8] = 0x43;
+        std::copy_n(sdoObject.begin(), 3, data + 9);
+      }
+      return 1;
+    }
     const auto exact = registerReplies.find({slave, reg});
     const auto own = replies.find(slave);
     std::copy_n((exact != registerReplies.end() ? exact->second
@@ -970,6 +991,89 @@ TEST(BusCore, AConnectorThatBouncesIsFoundOneRoundAfterItsLastContact) {
     s.put(2, kNone);
     EXPECT_LE(s.cyclesWithheld(lost), Segment::kRound);
   }
+}
+
+// A connector that works loose makes and breaks contact for long, at any rhythm: no rhythm may
+// keep step with the reads and leave the flapping slave recorded wrong.
+TEST(BusCore, NoFlappingRhythmWithholdsTheOthersPastTheLossTimeout) {
+  constexpr uint16_t kFlapping = 22, kLost = 20, kHealthy = 11;
+  for (const bool another_lost : {false, true})
+    for (int off = 1; off <= 60; ++off)
+      for (const int on : {1, off / 2, off - 1, off, off + 1, 25, 60}) {
+        if (on < 1)
+          continue;
+        SCOPED_TRACE(std::to_string(on) + " cycles on, " + std::to_string(off) + " off" +
+                     (another_lost ? ", another lost" : ""));
+        Segment s;
+        s.run();
+        if (another_lost) {
+          s.put(kLost, kNone);
+          ASSERT_LE(s.cyclesWithheld({kLost}), Segment::kRound);
+        }
+        int withheld = 0, longest = 0;
+        for (int i = 0; i < 800; ++i) {
+          const int phase = i % (on + off);
+          if (phase == 0 || phase == off)
+            s.put(kFlapping, phase == 0 ? kNone : kOp);
+          s.cycle();
+          withheld = s.delivered.count(kHealthy) ? 0 : withheld + 1;
+          longest = std::max(longest, withheld);
+          ASSERT_LE(s.datagrams, 1);
+          ASSERT_FALSE(phase < off && s.delivered.count(kFlapping)) << "data for a silent slave";
+          ASSERT_FALSE(another_lost && s.delivered.count(kLost)) << "data for a silent slave";
+        }
+        EXPECT_LT(longest, Segment::kLossCycles);
+      }
+}
+
+TEST(BusCore, AReturnedSlavesSilenceIsReadAgainAtOnce) {
+  for (uint16_t slave = 1; slave <= Segment::kSlaves; ++slave) {
+    SCOPED_TRACE(slave);
+    Segment s;
+    s.run();
+    s.put(slave, kNone);
+    ASSERT_LE(s.cyclesWithheld({slave}), Segment::kRound);
+    ASSERT_EQ(s.bus->getSlaveALStatus(slave).state, kNone);
+    s.put(slave, kOp);
+    int cycles = 0;
+    while (s.bus->getSlaveALStatus(slave).state == kNone && cycles <= Segment::kRound) {
+      s.cycle();
+      ++cycles;
+    }
+    EXPECT_LE(cycles, Segment::kRound);
+  }
+}
+
+// An AL read waits for the SDO before it, six datagrams, so the bound of one round does not hold.
+TEST(BusCore, ASlaveLostDuringSdoTrafficIsFoundOneReadPerSdo) {
+  Segment s;
+  s.run();
+  s.transport->mailbox_.coe = true;
+  std::array<MailboxRequest::Ptr, 2> stream; // one under way, one waiting
+  int answered = 0;
+  auto cycle = [&] {
+    for (auto& sdo : stream)
+      if (!sdo || sdo->status != MailboxStatus::Pending) {
+        answered += sdo && sdo->status == MailboxStatus::Success;
+        sdo = s.bus->requestSdo(1, 0x1018, 4, 4);
+      }
+    s.cycle();
+    ASSERT_LE(s.datagrams, 1);
+  };
+  for (int i = 0; i < 20; ++i)
+    cycle();
+  s.put(Segment::kSlaves, kNone);
+  answered = 0;
+  int withheld = 0;
+  for (; withheld < 1000; ++withheld) {
+    cycle();
+    if (s.everyoneElseDelivered({Segment::kSlaves}))
+      break;
+    ASSERT_TRUE(s.delivered.empty());
+  }
+  EXPECT_LE(withheld, 13 * Segment::kRound) << "at most the two SDOs between two reads";
+  EXPECT_GE(answered, withheld / 13) << "the SDOs go on";
+  RecordProperty("withheld", withheld);
 }
 
 TEST(BusCore, AnUnexplainedSteadyShortfallSweepsOnceAPeriod) {
