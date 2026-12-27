@@ -86,6 +86,13 @@ class SOEM_RSL_EXPORT EthercatSlaveBase {
   virtual void updateRead() = 0;
 
   /**
+   * @brief      Whether the slave wrote its part of the last frame's input data. Asked only
+   *             while the working counter is short. The bus clears the input data before each
+   *             send, so a slave type that never sends only zeros can tell.
+   */
+  virtual bool answered() const { return true; }
+
+  /**
    * @brief      Called during writing to the ethercat bus. Use this method to
    *             stage a command for the slave
    */

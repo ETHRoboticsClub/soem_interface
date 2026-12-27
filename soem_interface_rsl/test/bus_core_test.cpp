@@ -139,6 +139,7 @@ struct ScriptedTransport final : BusTransport {
   int wkc_{0};
   std::deque<int> wkcScript_;
   std::vector<std::vector<uint8_t>> outputs_, inputs_;
+  std::set<uint16_t> absent_; // slaves that write no inputs into the frame
   std::vector<AlStatus> al_;
   std::deque<TransportError> errors_;
   int sdoResult_{1};
@@ -187,6 +188,9 @@ struct ScriptedTransport final : BusTransport {
       wkc_ = wkcScript_.front();
       wkcScript_.pop_front();
     }
+    for (uint16_t s = 1; s <= count_ && wkc_ > 0; ++s)
+      if (!absent_.count(s))
+        std::fill(inputs_[s].begin(), inputs_[s].end(), 0xBB);
     return wkc_;
   }
   void requestAlState(uint16_t slave, uint16_t state) override {
@@ -253,6 +257,9 @@ struct ScriptedSlave final : EthercatSlaveBase {
   bool startup() override {
     log_.add("slave.startup:" + name_);
     return startupResult;
+  }
+  bool answered() const override {
+    return !bus_->inputsAllZero(static_cast<uint16_t>(address_));
   }
   void updateRead() override {
     log_.add("slave.read:" + name_);
@@ -912,6 +919,10 @@ struct Segment : Fixture {
   }
   void cycle(std::optional<int> wkc = {}) {
     transport->wkc_ = wkc.value_or(counter());
+    transport->absent_.clear();
+    for (const auto& [slave, state] : fallen)
+      if ((state & 0x0f) != kSafeOp)
+        transport->absent_.insert(slave);
     log.events.clear();
     bus->updateWrite();
     bus->updateRead();
@@ -991,6 +1002,46 @@ TEST(BusCore, AConnectorThatBouncesIsFoundOneRoundAfterItsLastContact) {
     s.put(2, kNone);
     EXPECT_LE(s.cyclesWithheld(lost), Segment::kRound);
   }
+}
+
+// The counter stays as it was, so only the empty input block tells that the lost slave is gone.
+TEST(BusCore, ASlaveLostAsAnotherReturnsHasNoDataHandedOn) {
+  for (const uint16_t returning : {1, 13, Segment::kSlaves})
+    for (const uint16_t lost : {2, 12, Segment::kSlaves - 1})
+      // From inside the sweep that follows the first loss to long after it.
+      for (const int after : {0, 5, 20, 60, 150}) {
+        SCOPED_TRACE(std::to_string(returning) + " returns as " + std::to_string(lost) +
+                     " is lost, cycle " + std::to_string(after));
+        Segment s;
+        s.run();
+        s.put(returning, kNone);
+        ASSERT_LE(s.cyclesWithheld({returning}), Segment::kRound);
+        for (int i = 0; i < after; ++i)
+          s.cycle();
+        s.put(returning, kOp);
+        s.put(lost, kNone);
+        int withheld = 0;
+        for (int cycles = 0; !s.everyoneElseDelivered({lost}); ++cycles) {
+          ASSERT_LT(cycles, Segment::kLossCycles);
+          s.cycle();
+          ASSERT_LE(s.datagrams, 1);
+          ASSERT_FALSE(s.delivered.count(lost)) << "cycle " << cycles;
+          withheld += s.delivered.empty();
+        }
+        EXPECT_LE(withheld, Segment::kRound);
+      }
+}
+
+TEST(BusCore, ALostFrameLeavesNoOldInputsBehind) {
+  Segment s;
+  s.run();
+  s.cycle();
+  ASSERT_FALSE(s.bus->inputsAllZero(1));
+  s.transport->wkc_ = -1; // nothing came back
+  s.bus->updateWrite();
+  s.bus->updateRead();
+  for (uint16_t slave = 1; slave <= Segment::kSlaves; ++slave)
+    EXPECT_TRUE(s.bus->inputsAllZero(slave)) << slave;
 }
 
 // A connector that works loose makes and breaks contact for long, at any rhythm: no rhythm may

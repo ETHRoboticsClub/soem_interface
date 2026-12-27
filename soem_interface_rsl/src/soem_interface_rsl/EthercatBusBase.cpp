@@ -297,20 +297,28 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       // valid and only the others are withheld: one rebooted or unpowered slave
       // does not stale the whole bus. Any other shortfall withholds everyone.
       if (wkc_ != exchangingWorkingCounter()) return;
-      for (auto& slave : slaves_) {
-        if (exchanging(static_cast<uint16_t>(slave->getAddress()))) slave->updateRead();
-      }
-      {
-        std::lock_guard<std::mutex> guard(sourceTimeMutex_);
-        for (const auto& slave : slaves_) {
-          const auto address = static_cast<uint16_t>(slave->getAddress());
-          if (exchanging(address)) processDataSourceTimes_[address] = sourceTime;
+      // One slave lost in the frame in which another returns leaves the sum as it was: a slave
+      // that left no data is withheld, and the sweep looks again.
+      bool contradicted = false;
+      for (size_t i = 0; i < slaves_.size(); ++i) {
+        const auto address = static_cast<uint16_t>(slaves_[i]->getAddress());
+        if (!exchanging(address)) continue;
+        if (!slaves_[i]->answered()) {
+          contradicted = suspects_[i] = true;
+          continue;
         }
+        slaves_[i]->updateRead();
+        std::lock_guard<std::mutex> guard(sourceTimeMutex_);
+        processDataSourceTimes_[address] = sourceTime;
       }
+      // A sweep that runs already may have read it before it was lost.
+      if (contradicted && (!contradicted_ || !diagnosticSweep_)) requestSweep();
+      contradicted_ = contradicted;
       return;
     }
     // Reset working counter too low counter.
     workingCounterTooLowCounter_ = 0;
+    contradicted_ = false;
     // A slave recorded silent is back.
     if (wkc_ != previousWkc_ && std::any_of(slaves_.begin(), slaves_.end(), [this](const auto& slave) {
           return observedAL_[static_cast<uint16_t>(slave->getAddress())].load() == EC_STATE_NONE;
@@ -344,6 +352,11 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     //! Send the EtherCAT data.
     updateWriteStamp_ = std::chrono::high_resolution_clock::now();
     std::lock_guard<std::mutex> guard(contextMutex_);
+    // A frame that does not come back must not leave the last one's inputs as its own.
+    for (const auto& slave : slaves_) {
+      const auto in = transport_->inputs(static_cast<uint16_t>(slave->getAddress()));
+      std::fill_n(in.data, in.size, uint8_t{0});
+    }
     transport_->sendProcessData();
     sentProcessData_ = true;
   }
@@ -1015,6 +1028,12 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     memcpy(buf, in.data, size);
   }
 
+  bool inputsAllZero(const uint16_t slave) const {
+    std::lock_guard<std::mutex> guard(contextMutex_);
+    const auto in = transport_->inputs(slave);
+    return std::all_of(in.data, in.data + in.size, [](uint8_t byte) { return byte == 0; });
+  }
+
   void writeRxPdo(const uint16_t slave, int size, const void* buf) {
     assert(static_cast<int>(slave) <= transport_->slaveCount());
     std::lock_guard<std::mutex> guard(contextMutex_);
@@ -1287,6 +1306,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   // Per slave address: took part in a full exchange since its last AL answer.
   std::array<bool, EC_MAXSLAVE> exchangedSinceAl_{};
   std::optional<int> previousWkc_;
+  bool contradicted_{false}; // a slave taken as exchanging left no data in the last such frame
   bool sweepDue_{false}; // the last sweep ended with slaves due
   static constexpr size_t kMaxSweepRounds = 4;
   size_t alReads_{0}, alReadsLeft_{0};
@@ -1355,6 +1375,8 @@ EthercatBusBase::EthercatBusBase(const std::string& name) : EthercatBusBaseTempl
 EthercatBusBase::EthercatBusBase(std::unique_ptr<BusTransport> transport) : EthercatBusBaseTemplateAdapter(std::move(transport)) {}
 
 EthercatBusBase::~EthercatBusBase() = default;
+
+bool EthercatBusBase::inputsAllZero(uint16_t slave) const { return pImpl_->inputsAllZero(slave); }
 
 bool EthercatBusBase::busIsAvailable(const std::string& name) {
   return soemInterfaceExists(name);
