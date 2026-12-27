@@ -122,7 +122,7 @@ struct ScriptedMailbox final : MailboxTransport {
                 size, data);
     return 1;
   }
-  void cancel() override { flight = false; }
+  void cancel() override { flight = counting = false; }
 };
 
 struct ScriptedTransport final : BusTransport {
@@ -478,7 +478,7 @@ TEST(BusCore, FirstLowCycleSchedulesAnAlSweepWhoseAnswerIsObservedPerSlave) {
   EXPECT_EQ(al1.code, 0x1b);
   EXPECT_EQ(f.bus->getEthercatState(1), ETHERCAT_SM_STATE::ERROR)
       << "cyclic state reads use the sweep's observation";
-  // A frozen reply is a timeout: observed NONE, not unobserved.
+  // A reply still on its way says nothing.
   f.transport->mailbox_.frozen = true;
   const auto al2 = f.bus->getSlaveALStatus(2);
   EXPECT_TRUE(al2.observed);
@@ -490,7 +490,7 @@ TEST(BusCore, LeavingOpForgetsObservationsAndSilentSlaveIsObservedOffTheBus) {
   ASSERT_TRUE(f.startup());
   f.activate();
   f.transport->mailbox_.frozen = true;
-  f.transport->wkc_ = f.transport->expectedWorkingCounter() - 1;
+  f.transport->wkc_ = -1; // the link is down: no process data comes back either
   f.bus->updateWrite();
   f.bus->updateRead(); // schedules the sweep and starts the first datagram
   f.bus->updateWrite();
@@ -991,6 +991,36 @@ TEST(BusCore, AConnectorThatBouncesIsFoundOneRoundAfterItsLastContact) {
     s.put(2, kNone);
     EXPECT_LE(s.cyclesWithheld(lost), Segment::kRound);
   }
+}
+
+TEST(BusCore, ALostAlReplyDoesNotMakeAHealthySlaveSilent) {
+  constexpr uint16_t kLost = 20;
+  Segment s;
+  s.run();
+  s.put(kLost, kNone);
+  for (int i = 0; i < 5; ++i) // into the round, before it reaches the lost one
+    s.cycle();
+  s.transport->mailbox_.frozen = true;
+  const auto until = std::chrono::steady_clock::now() + AsyncMailbox::kTimeout;
+  const auto noneSilent = [&] {
+    for (uint16_t slave = 1; slave <= Segment::kSlaves; ++slave)
+      if (slave != kLost && s.bus->getSlaveALStatus(slave).observed &&
+          s.bus->getSlaveALStatus(slave).state == kNone)
+        return false;
+    return true;
+  };
+  while (std::chrono::steady_clock::now() < until) {
+    s.cycle();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  s.transport->mailbox_.frozen = false;
+  int cycles = 0;
+  while (!s.everyoneElseDelivered({kLost})) {
+    ASSERT_LE(++cycles, Segment::kRound + 1) << "the lost reply costs one more read";
+    s.cycle();
+    ASSERT_TRUE(noneSilent());
+  }
+  EXPECT_EQ(s.bus->getSlaveALStatus(kLost).state, kNone);
 }
 
 // A connector that works loose makes and breaks contact for long, at any rhythm: no rhythm may

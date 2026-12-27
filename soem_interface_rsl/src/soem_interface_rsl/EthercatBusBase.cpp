@@ -459,15 +459,18 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       if (status == MailboxStatus::Pending) return;
       const uint16_t address = diagnosticRequest_->slave;
       if (diagnosticRequest_->index == ECT_REG_ALSTAT) {
+        // A reply that did not come back says nothing about the slave: its last record stands and
+        // it stays due. Without process data back either, the link is down for every slave.
+        const bool replyLost = status == MailboxStatus::Timeout && wkc_ >= 0;
         if (status == MailboxStatus::Success) {
           const auto& data = diagnosticRequest_->registers;
           const AlStatus observed{static_cast<uint16_t>(data[0] | (uint16_t(data[1]) << 8)),
                                   static_cast<uint16_t>(data[4] | (uint16_t(data[5]) << 8))};
           transport_->recordAlStatus(address, observed);
           observe(address, uint32_t(observed.state) | (uint32_t(observed.code) << 16));
-        } else {
-          // No answer is an observation: the slave is off the bus (Timeout,
-          // TransportError). A cancelled or unavailable read says nothing.
+        } else if (!replyLost) {
+          // No answer is an observation: the slave is off the bus. A cancelled or unavailable
+          // read says nothing.
           transport_->recordAlStatus(address, {EC_STATE_NONE, transport_->alStatus(address).code});
           const bool silent = status == MailboxStatus::Timeout || status == MailboxStatus::TransportError;
           observe(address, silent ? uint32_t(EC_STATE_NONE) : kUnobservedAL);
@@ -475,7 +478,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
         if (observedAL_[address].load() == EC_STATE_NONE) suspects_[diagnosticSlave_] = true;
         ++alReads_;
         // An answer from before the counter's last change leaves the slave due.
-        if (!readBeforeChange_ && alDue_[diagnosticSlave_]) {
+        if (!replyLost && !readBeforeChange_ && alDue_[diagnosticSlave_]) {
           alDue_[diagnosticSlave_] = false;
           --alReadsLeft_;
         }
