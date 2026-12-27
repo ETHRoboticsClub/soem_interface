@@ -183,9 +183,9 @@ class SOEM_RSL_EXPORT EthercatBusBase : private EthercatBusBaseTemplateAdapter {
   // keeps the bus load at one tiny datagram per 500 ms while a return is
   // still seen well within the master's settle time.
   static constexpr std::chrono::milliseconds kSlaveCountPeriod{500};
-  // While the working counter stays low, the AL sweep repeats at this spacing
-  // so a slave's loss and return stay observed, not only the first shortfall;
-  // it matches the master's 250 ms bus monitor.
+  // While the working counter stays low at one value, the AL sweep repeats at
+  // this spacing, matching the master's 250 ms bus monitor; a changed value
+  // has every slave read again at once.
   static constexpr std::chrono::milliseconds kDegradedSweepPeriod{250};
   // Slaves answering a broadcast read on a bus that is not started (opens and
   // closes the segment, writes nothing); -1 when started or not openable.

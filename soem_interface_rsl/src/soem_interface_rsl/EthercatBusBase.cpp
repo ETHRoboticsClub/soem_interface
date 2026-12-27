@@ -282,10 +282,13 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     //! Check the working counter.
     if (wkc_ < expectedWorkingCounter) {
       ++workingCounterTooLowCounter_;
-      if (workingCounterTooLowCounter_ == 1 ||
-          (!diagnosticSweep_ && updateReadStamp_ - lastSweepEnd_ >= EthercatBusBase::kDegradedSweepPeriod)) {
-        diagnosticSweep_ = true;
+      if (wkc_ != previousWkc_) {
+        requestSweep();
+      } else if (!diagnosticSweep_ &&
+                 (sweepDue_ || updateReadStamp_ - lastSweepEnd_ >= EthercatBusBase::kDegradedSweepPeriod)) {
+        startSweep();
       }
+      previousWkc_ = wkc_;
       reportWorkingCounter(expectedWorkingCounter);
       // The working counter is one sum over the frame. When it equals exactly
       // what the slaves the AL sweep sees exchanging contribute, their data is
@@ -306,6 +309,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     }
     // Reset working counter too low counter.
     workingCounterTooLowCounter_ = 0;
+    previousWkc_ = wkc_;
     reportWorkingCounter(expectedWorkingCounter);
 
     //! Each slave attached to this bus reads its data to the buffer.
@@ -445,7 +449,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     if (diagnosticRequest_) {
       const auto status = diagnosticRequest_->status.load(std::memory_order_acquire);
       if (status == MailboxStatus::Pending) return;
-      const auto address = static_cast<uint16_t>(slaves_[diagnosticSlave_]->getAddress());
+      const uint16_t address = diagnosticRequest_->slave;
       if (diagnosticRequest_->index == ECT_REG_ALSTAT) {
         if (status == MailboxStatus::Success) {
           const auto& data = diagnosticRequest_->registers;
@@ -460,51 +464,98 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
           const bool silent = status == MailboxStatus::Timeout || status == MailboxStatus::TransportError;
           observedAL_[address].store(silent ? uint32_t(EC_STATE_NONE) : kUnobservedAL);
         }
-        // A slave that did not answer its AL read would only time out again.
-        if ((diagnosticCounters_ || sweepEvidence_) && status == MailboxStatus::Success) {
-          diagnosticRequest_ = mailbox_.submit(MailboxRequest::Kind::Register, address,
-              kEscCountersBase, 0, kEscCountersSpan);
-          return;
+        diagnosticSlave_ = (diagnosticSlave_ + 1) % slaves_.size();
+        ++alReads_;
+        --alReadsLeft_;
+      } else {
+        if (status == MailboxStatus::Success) {
+          const auto& raw = diagnosticRequest_->registers;
+          size_t i = 0;
+          for (const auto& reg : REG::ERROR_COUNTERS_LIST) {
+            const uint8_t value = raw[reg.addr - kEscCountersBase];
+            auto& counter = busDiagnosisLog_.errorCounters_[counterSlave_][i++];
+            counter.fullValue += static_cast<uint8_t>(value - counter.previousValue);
+            counter.previousValue = value;
+          }
+          std::copy_n(raw.begin(), kEscCountersSpan, sweepCounters_[counterSlave_].begin());
+          sweepCountersRead_[counterSlave_] = true;
         }
-      } else if (status == MailboxStatus::Success) {
-        const auto& raw = diagnosticRequest_->registers;
-        size_t i = 0;
-        for (const auto& reg : REG::ERROR_COUNTERS_LIST) {
-          const uint8_t value = raw[reg.addr - kEscCountersBase];
-          auto& counter = busDiagnosisLog_.errorCounters_[diagnosticSlave_][i++];
-          counter.fullValue += static_cast<uint8_t>(value - counter.previousValue);
-          counter.previousValue = value;
-        }
-        std::copy_n(raw.begin(), kEscCountersSpan, sweepCounters_[diagnosticSlave_].begin());
-        sweepCountersRead_[diagnosticSlave_] = true;
+        ++counterSlave_;
       }
       diagnosticRequest_.reset();
-      if (++diagnosticSlave_ == slaves_.size()) {
-        diagnosticSlave_ = 0;
-        diagnosticSweep_ = false;
-        busDiagnosisLog_.ecatApplicationLayerStatus = EC_STATE_OPERATIONAL;
-        for (const auto& device : slaves_) {
-          const auto previous = busDiagnosisLog_.ecatApplicationLayerStatus;
-          const auto state = transport_->alStatus(static_cast<uint16_t>(device->getAddress())).state;
-          busDiagnosisLog_.ecatApplicationLayerStatus = std::min(int(previous & 0x0f), int(state & 0x0f)) |
-                                                       ((previous | state) & EC_STATE_ERROR);
-        }
-        busDiagnosisLog_.fullyUpdated = true;
-        lastSweepEnd_ = std::chrono::high_resolution_clock::now();
-        if (sweepEvidence_) recordEvidence();
-        sweepEvidence_ = false;
-      }
     }
     if (diagnosticSweep_ && !slaves_.empty()) {
-      if (diagnosticSlave_ == 0) {
-        sweepEvidence_ = evidencePending_;
-        evidencePending_ = false;
-        std::fill(sweepCountersRead_.begin(), sweepCountersRead_.end(), false);
+      if (alReadsLeft_ > 0) {
+        submitDiagnostic(diagnosticSlave_, ECT_REG_ALSTAT, 6);
+      } else {
+        if (evidencePending_ && counterSlave_ == 0) {
+          sweepEvidence_ = true;
+          evidencePending_ = false;
+        }
+        const bool counters = diagnosticCounters_ || sweepEvidence_;
+        // A slave that did not answer its AL read would only time out again.
+        while (counters && counterSlave_ < slaves_.size() && !answeredAl(counterSlave_)) ++counterSlave_;
+        if (counters && counterSlave_ < slaves_.size())
+          submitDiagnostic(counterSlave_, kEscCountersBase, kEscCountersSpan);
+        else
+          endSweep();
       }
-      diagnosticRequest_ = mailbox_.submit(MailboxRequest::Kind::Register,
-          static_cast<uint16_t>(slaves_[diagnosticSlave_]->getAddress()), ECT_REG_ALSTAT, 0, 6);
     }
     serviceSlaveCount();
+  }
+
+  // An AL sweep reads every slave's AL status, one datagram a cycle, then the ESC error
+  // counters if they are wanted.
+  void startSweep() {
+    diagnosticSweep_ = true;
+    sweepDue_ = false;
+    alReads_ = 0;
+    alReadsLeft_ = slaves_.size();
+    counterSlave_ = 0;
+    std::fill(sweepCountersRead_.begin(), sweepCountersRead_.end(), false);
+  }
+
+  // The working counter fell, or changed while short. A running sweep may have read the slave
+  // behind the change before it, so it goes on until every slave was read after it. The rounds
+  // are bounded: the slave count and the drop evidence wait for the sweep's end.
+  void requestSweep() {
+    if (!diagnosticSweep_) {
+      startSweep();
+      return;
+    }
+    const size_t inFlight = diagnosticRequest_ && diagnosticRequest_->index == ECT_REG_ALSTAT ? 1 : 0;
+    if (alReads_ < kMaxSweepRounds * slaves_.size())
+      alReadsLeft_ = slaves_.size() + inFlight;
+    else
+      sweepDue_ = true;
+  }
+
+  // Goes out in this cycle if the wire is free, so a sweep takes one cycle per slave.
+  void submitDiagnostic(size_t index, uint16_t reg, uint8_t size) {
+    diagnosticRequest_ = mailbox_.submit(MailboxRequest::Kind::Register,
+        static_cast<uint16_t>(slaves_[index]->getAddress()), reg, 0, size);
+    mailbox_.startIfIdle();
+  }
+
+  bool answeredAl(size_t index) const {
+    const uint32_t observed = observedAL_[slaves_[index]->getAddress()].load();
+    return observed != kUnobservedAL && observed != EC_STATE_NONE;
+  }
+
+  void endSweep() {
+    diagnosticSlave_ = 0;
+    diagnosticSweep_ = false;
+    busDiagnosisLog_.ecatApplicationLayerStatus = EC_STATE_OPERATIONAL;
+    for (const auto& device : slaves_) {
+      const auto previous = busDiagnosisLog_.ecatApplicationLayerStatus;
+      const auto state = transport_->alStatus(static_cast<uint16_t>(device->getAddress())).state;
+      busDiagnosisLog_.ecatApplicationLayerStatus = std::min(int(previous & 0x0f), int(state & 0x0f)) |
+                                                   ((previous | state) & EC_STATE_ERROR);
+    }
+    busDiagnosisLog_.fullyUpdated = true;
+    lastSweepEnd_ = std::chrono::high_resolution_clock::now();
+    if (sweepEvidence_) recordEvidence();
+    sweepEvidence_ = false;
   }
 
   // A slave exchanges process data in SAFE-OP and OP; one the sweep has not
@@ -590,7 +641,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
 
   void recordEvidenceNext(int expectedWorkingCounter) {
     evidencePending_ = true;
-    diagnosticSweep_ = true;
+    if (!diagnosticSweep_) startSweep();
     evidenceWkc_ = wkc_.load();
     evidenceExpectedWkc_ = expectedWorkingCounter;
   }
@@ -690,7 +741,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
 
   bool doBusMonitoring(bool logErrorCounterForDiagnosis) {
     if (cyclicActive_) {
-      diagnosticSweep_ = true;
+      if (!diagnosticSweep_) startSweep();
       diagnosticCounters_ = logErrorCounterForDiagnosis;
       return busIsOk();
     }
@@ -947,8 +998,9 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       else mailbox_.disable();
       diagnosticRequest_.reset();
       for (auto& status : observedAL_) status.store(kUnobservedAL);
+      previousWkc_.reset();
       diagnosticSlave_ = 0;
-      diagnosticSweep_ = false;
+      diagnosticSweep_ = sweepDue_ = false;
       sweepEvidence_ = evidencePending_ = false;
       countRequest_.reset();
       recoveryRequest_.reset();
@@ -1171,7 +1223,11 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   bool diagnosticSweep_{false}, diagnosticCounters_{false};
   static constexpr uint32_t kUnobservedAL = 0xffffffff;
   std::array<std::atomic<uint32_t>, EC_MAXSLAVE> observedAL_{};
-  size_t diagnosticSlave_{0};
+  std::optional<int> previousWkc_;
+  bool sweepDue_{false}; // the counter changed after the running sweep's last round
+  static constexpr size_t kMaxSweepRounds = 4;
+  size_t alReads_{0}, alReadsLeft_{0};
+  size_t diagnosticSlave_{0}, counterSlave_{0}; // the slave read next
   MailboxRequest::Ptr diagnosticRequest_;
   std::chrono::time_point<std::chrono::high_resolution_clock> lastSweepEnd_{};
   MailboxRequest::Ptr countRequest_;

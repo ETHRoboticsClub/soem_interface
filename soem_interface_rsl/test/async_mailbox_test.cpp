@@ -86,6 +86,17 @@ int main(){
     box.tick();
     assert(second->status==MailboxStatus::Success && !wire.flight);
   }
+  // A request submitted after the update's tick goes out in the same update, and only one.
+  {
+    const int submissions=wire.submissions;box.tick();
+    auto late=box.submit(MailboxRequest::Kind::Register,1,0x0130,0,6);
+    auto next=box.submit(MailboxRequest::Kind::Register,1,0x0130,0,6);
+    box.startIfIdle();assert(wire.submissions-submissions==1 && wire.flight);
+    box.startIfIdle();assert(wire.submissions-submissions==1);
+    box.tick();assert(late->status==MailboxStatus::Success);
+    box.startIfIdle();assert(wire.submissions-submissions==2);
+    box.tick();assert(next->status==MailboxStatus::Success);
+  }
   wire.objects[{0x603f,0}]=0x8611;
   auto fault=box.submit(MailboxRequest::Kind::Read,2,0x603f,0,2);
   drive(box,wire,fault);assert(fault->status==MailboxStatus::Success && fault->value==0x8611);

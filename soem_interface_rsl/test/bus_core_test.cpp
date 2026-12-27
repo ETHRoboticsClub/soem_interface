@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <deque>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -42,6 +43,7 @@ struct ScriptedMailbox final : MailboxTransport {
   std::vector<std::pair<uint16_t, uint16_t>> alControls; // (slave, AL control written)
   bool refuseOp{false};
   std::set<uint16_t> silent; // stations that answer no addressed datagram
+  bool answered{false};      // the datagram in flight passed its station before that fell silent
   int answering{0};          // slaves answering a broadcast
   MailboxEndpoint endpoint(uint16_t) const override { return {0x1000, 128, 0x1100, 128}; }
   uint8_t nextCounter(uint16_t) override {
@@ -53,6 +55,7 @@ struct ScriptedMailbox final : MailboxTransport {
     slave = s;
     reg = r;
     size = n;
+    answered = !silent.count(s);
     log.add("mbx:start:" + std::to_string(s) + ":" + std::to_string(r));
     if (write && r == 0x0120 && !silent.count(s)) {
       const uint16_t control = static_cast<uint16_t>(data[0] | (data[1] << 8));
@@ -87,7 +90,7 @@ struct ScriptedMailbox final : MailboxTransport {
       counting = false;
       return answering;
     }
-    if (silent.count(slave))
+    if (!answered)
       return 0;
     const auto exact = registerReplies.find({slave, reg});
     const auto own = replies.find(slave);
@@ -848,4 +851,175 @@ TEST(BusCore, LinkEvidenceNamesASilentSlaveAndAShortfallNoSlaveExplains) {
   EXPECT_NE(lines[0].find("drive7 (slave 7): no answer (off the bus); ESC counters unread"),
             std::string::npos)
       << lines[0];
+}
+
+// A segment whose slaves change between two cycles: the working counter and the AL answers
+// follow from their states. It cycles without waiting, so every bound is in cycles.
+struct Segment : Fixture {
+  // V1's bus: 22 drives and 3 junctions, 2 ms a cycle, feedback invalid after 100 ms.
+  static constexpr int kSlaves = 25, kLossCycles = 50;
+  // The change's own cycle, one AL read a cycle, the one in flight at the change, its answer.
+  static constexpr int kRound = kSlaves + 3;
+  std::map<uint16_t, uint16_t> fallen; // slaves out of OP; kNone: silent
+  std::set<uint16_t> delivered;        // whose data the last cycle handed on
+  int datagrams{0};                    // the mailbox's in the last cycle
+  Segment() : Fixture(kSlaves) {}
+  void run() {
+    ASSERT_TRUE(startup());
+    transport->mailbox_.registerReply = {kOp, 0, 0, 0, 0, 0};
+    transport->mailbox_.answering = kSlaves;
+    activate();
+  }
+  void put(uint16_t slave, uint16_t state) {
+    auto& mailbox = transport->mailbox_;
+    fallen.erase(slave);
+    mailbox.silent.erase(slave);
+    mailbox.replies.erase(slave);
+    if (state == kOp)
+      return;
+    fallen[slave] = state;
+    if (state == kNone)
+      mailbox.silent.insert(slave);
+    else
+      mailbox.replies[slave] = {static_cast<uint8_t>(state)};
+  }
+  int counter() const {
+    int wkc = transport->expectedWorkingCounter();
+    for (const auto& [slave, state] : fallen)
+      wkc -= (state & 0x0f) == kSafeOp ? 2 : 3;
+    return wkc;
+  }
+  void cycle(std::optional<int> wkc = {}) {
+    transport->wkc_ = wkc.value_or(counter());
+    log.events.clear();
+    bus->updateWrite();
+    bus->updateRead();
+    delivered.clear();
+    datagrams = 0;
+    for (const auto& event : log.events) {
+      if (event.rfind("slave.read:s", 0) == 0)
+        delivered.insert(static_cast<uint16_t>(std::stoi(event.substr(12))));
+      datagrams += event.rfind("mbx:", 0) == 0;
+    }
+  }
+  bool everyoneElseDelivered(const std::set<uint16_t>& lost) const {
+    if (delivered.size() != kSlaves - lost.size())
+      return false;
+    return std::none_of(lost.begin(), lost.end(),
+                        [&](uint16_t slave) { return delivered.count(slave) != 0; });
+  }
+  // Cycles until exactly the others' data flows; nobody's may before.
+  int cyclesWithheld(const std::set<uint16_t>& lost) {
+    for (int cycles = 0; cycles < 4 * kLossCycles; ++cycles) {
+      cycle();
+      EXPECT_LE(datagrams, 1);
+      if (everyoneElseDelivered(lost))
+        return cycles;
+      EXPECT_TRUE(delivered.empty()) << "unexplained, but " << delivered.size() << " delivered";
+    }
+    return 4 * kLossCycles;
+  }
+};
+static_assert(Segment::kRound < Segment::kLossCycles);
+
+TEST(BusCore, ASlaveLostAnywhereInASweepWithholdsTheOthersForOneRound) {
+  for (const uint16_t victim : {1, 2, 13, Segment::kSlaves})
+    // From before the sweep's first read to past its error counters.
+    for (int into = 0; into <= 4 * Segment::kSlaves + 4; ++into) {
+      SCOPED_TRACE("slave " + std::to_string(victim) + ", cycle " + std::to_string(into));
+      Segment s;
+      s.run();
+      s.cycle(s.counter() - 1); // one short frame starts the sweep
+      for (int i = 0; i < into; ++i)
+        s.cycle();
+      s.put(victim, kNone);
+      ASSERT_LE(s.cyclesWithheld({victim}), Segment::kRound);
+    }
+}
+
+TEST(BusCore, ASlaveLostJustAfterAnothersSweepIsFoundAtOnce) {
+  Segment s;
+  s.run();
+  s.put(3, kNone);
+  ASSERT_LE(s.cyclesWithheld({3}), Segment::kRound);
+  for (int i = 0; i < 4 * Segment::kSlaves; ++i)
+    s.cycle();
+  s.put(7, kNone);
+  EXPECT_LE(s.cyclesWithheld({3, 7}), Segment::kRound);
+  // One of two returning in SAFE-OP keeps the counter short, with a new value.
+  for (int i = 0; i < 4 * Segment::kSlaves; ++i)
+    s.cycle();
+  s.put(7, kSafeOp);
+  EXPECT_LE(s.cyclesWithheld({3}), Segment::kRound);
+}
+
+TEST(BusCore, AConnectorThatBouncesIsFoundOneRoundAfterItsLastContact) {
+  for (const bool another_lost : {false, true}) {
+    SCOPED_TRACE(another_lost);
+    Segment s;
+    s.run();
+    std::set<uint16_t> lost{2};
+    if (another_lost) {
+      s.put(20, kNone);
+      lost.insert(20);
+    }
+    for (int i = 0; i < 10; ++i) {
+      s.put(2, i % 2 ? kOp : kNone);
+      s.cycle();
+    }
+    s.put(2, kNone);
+    EXPECT_LE(s.cyclesWithheld(lost), Segment::kRound);
+  }
+}
+
+TEST(BusCore, AnUnexplainedSteadyShortfallSweepsOnceAPeriod) {
+  // Counter 0 with nobody answering, no frame back at all, and a constant deficit.
+  for (const std::string fault : {"silent", "no frame", "deficit"}) {
+    SCOPED_TRACE(fault);
+    Segment s;
+    s.run();
+    if (fault != "deficit")
+      for (int slave = 1; slave <= Segment::kSlaves; ++slave)
+        s.put(static_cast<uint16_t>(slave), kNone);
+    const int wkc = fault == "silent" ? 0 : fault == "no frame" ? -1 : s.counter() - 1;
+    for (int i = 0; i < 6 * Segment::kSlaves; ++i) { // the sweep and its error counters
+      s.cycle(wkc);
+      EXPECT_TRUE(s.delivered.empty());
+    }
+    int datagrams = 0;
+    const auto began = std::chrono::steady_clock::now();
+    for (int i = 0; i < 50; ++i) {
+      s.cycle(wkc);
+      datagrams += s.datagrams;
+    }
+    if (std::chrono::steady_clock::now() - began < EthercatBusBase::kDegradedSweepPeriod / 2) {
+      EXPECT_EQ(datagrams, 0);
+    }
+  }
+}
+
+TEST(BusCore, ACounterThatNeverSettlesStarvesNeitherTheSlaveCountNorAnSdo) {
+  Segment s;
+  s.run();
+  s.put(3, kNone);
+  s.transport->mailbox_.answering = Segment::kSlaves - 1;
+  int cycles = 0;
+  auto flap = [&] {
+    s.put(9, ++cycles % 2 ? kNone : kOp);
+    s.cycle();
+    EXPECT_LE(s.datagrams, 1);
+  };
+  const auto deadline = std::chrono::steady_clock::now() + kCountWait;
+  while (!s.bus->getRespondingSlaves() && std::chrono::steady_clock::now() < deadline) {
+    flap();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_EQ(s.bus->getRespondingSlaves(), std::optional<int>(Segment::kSlaves - 1));
+  const auto sdo = s.bus->requestSdo(1, 0x1018, 4, 4);
+  const std::string first = "mbx:start:1:" + std::to_string(0x080d); // SM1 status
+  int waited = 0;
+  do
+    flap();
+  while (!std::count(s.log.events.begin(), s.log.events.end(), first) && ++waited < 10);
+  EXPECT_LE(waited, 1) << "an SDO waits for one AL read at most";
 }

@@ -132,6 +132,17 @@ class AsyncMailbox {
       // The reply freed the wire, so the next datagram goes out this tick: one
       // round trip per cyclic update, still never two datagrams in flight.
     }
+    startNext(now);
+  }
+
+  // Sends a request submitted after this cycle's tick, unless the tick already sent one.
+  void startIfIdle(Clock::time_point now = Clock::now()) {
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (lock && enabled_ && !inFlight_ && !active_) startNext(now);
+  }
+
+ private:
+  void startNext(Clock::time_point now) {
     if (!active_) {
       if (queue_.empty()) return;
       active_ = queue_.front().request;
@@ -185,7 +196,6 @@ class AsyncMailbox {
     if (!inFlight_) finish(MailboxStatus::TransportError, sentMailbox_);
   }
 
- private:
   enum class Phase { DrainStatus, Drain, SendStatus, Send, ReceiveStatus, Receive, Register, Count };
   static bool isCoe(MailboxRequest::Kind kind) {
     return kind == MailboxRequest::Kind::Read || kind == MailboxRequest::Kind::Write;
