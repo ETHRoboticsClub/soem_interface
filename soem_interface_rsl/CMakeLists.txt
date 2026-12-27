@@ -43,7 +43,6 @@ add_library(
   src/${PROJECT_NAME}/common/ThreadSleep.cpp
   src/${PROJECT_NAME}/common/Macros.cpp
   src/${PROJECT_NAME}/EthercatSlaveBase.cpp
-  src/${PROJECT_NAME}/EthercatBusManagerBase.cpp
   src/${PROJECT_NAME}/EthercatBusBase.cpp
   src/${PROJECT_NAME}/SoemTransport.cpp
 )

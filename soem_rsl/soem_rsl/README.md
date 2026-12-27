@@ -1,38 +1,22 @@
 # Simple Open EtherCAT Master Library
-[![Build Status](https://travis-ci.org/OpenEtherCATsociety/soem_rsl.svg?branch=master)](https://travis-ci.org/OpenEtherCATsociety/soem_rsl)
-[![Build status](https://ci.appveyor.com/api/projects/status/bqgirjsxog9k1odf?svg=true)](https://ci.appveyor.com/project/hefloryd/soem_rsl-5kq8b)
 
 BUILDING
 ========
 
 
-Prerequisites for all platforms
--------------------------------
+Prerequisites
+-------------
 
  * CMake 2.8.0 or later
 
 
-Windows (Visual Studio)
------------------------
-
- * Start a Visual Studio command prompt then:
-   * `mkdir build`
-   * `cd build`
-   * `cmake .. -G "NMake Makefiles"`
-   * `nmake`
-
-Linux & macOS
---------------
+Linux
+-----
 
    * `mkdir build`
    * `cd build`
    * `cmake ..`
    * `make`
-
-ERIKA Enterprise RTOS
----------------------
-
- * Refer to http://www.erika-enterprise.com/wiki/index.php?title=EtherCAT_Master
 
 Documentation
 -------------
