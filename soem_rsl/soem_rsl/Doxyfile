@@ -668,9 +668,7 @@ WARN_LOGFILE           =
 INPUT                  = doc/tutorial.txt \
                          doc/soem_rsl.dox \
                          soem_rsl \
-                         test/linux/ebox \
                          test/linux/eepromtool \
-                         test/linux/red_test \
                          test/linux/simple_test \
                          test/linux/slaveinfo
 

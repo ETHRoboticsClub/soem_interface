@@ -41,10 +41,6 @@ To build the library from source, clone the latest version from this repository 
 	cd ../
 	catkin build soem_interface
 
-To build the examples, execute the following command inside of your catkin workspace:
-	
-	catkin build soem_interface_examples
-	
 ## Classes
 
 #### EthercatSlaveBase
@@ -56,9 +52,6 @@ Similarly, the slaves can retrieve the buffered read messages from the bus with 
 This class represents a physical ethercat bus containing multiple ethercat slaves. 
 It manages the slaves on the bus using the methods from soem.  With updateRead() and updatewrite() the staged slave messages are written/read to/from all the slaves on the bus simultaneously. 
 EthercatSlaves can be added with addSlave(). After all the slaves have been added the startup() method to actually start the communication of the bus.
-
-#### EthercatBusManagerBase
-If multiple buses are connected to the same master then the buses are managed by the EthercatBusManagerBase.
 
 ## Note
 Due to the current pandemic we could not test this version of the soem_interface.
@@ -88,6 +81,3 @@ Working-counter edges coalesce into asynchronous AL-state sweeps. Periodic
 monitoring uses the same pump, including error counters. `getSlaveALStatus`
 reports the last observation (or unavailable), not a fresh synchronous bus read;
 an observed state of NONE means the slave answered nothing and is off the bus.
-The application must call `EthercatMaster::logBusDiagnosis` from its non-cyclic
-executor to write enabled diagnostic logs. The controls application does this in
-its status callback.
