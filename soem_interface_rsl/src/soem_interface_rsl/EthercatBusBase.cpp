@@ -181,6 +181,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       alDue_.assign(slaves_.size(), false);
       suspects_.assign(slaves_.size(), false);
       withoutData_.assign(slaves_.size(), false);
+      answersWithoutData_.assign(slaves_.size(), false);
       recordedCounters_.assign(slaves_.size(), {});
       nSlaves_ = slaves_.size();
       initlialized_ = true;
@@ -300,11 +301,16 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       // The working counter is one sum over the frame. When it equals exactly
       // what the slaves the AL sweep sees exchanging contribute, their data is
       // valid and only the others are withheld: one rebooted or unpowered slave
-      // does not stale the whole bus. Until the sweep has read every slave, those that left
-      // data may explain the counter instead; after it only the AL answers may, or a slave that
-      // takes no outputs could stay hidden. Any other shortfall withholds everyone.
-      const bool explainedByData = alReadsLeft_ > 0 && wkc_ == workingCounterOf(Exchanging::ByData);
-      if (!explainedByData && wkc_ != workingCounterOf(Exchanging::ByAl)) return;
+      // does not stale the whole bus. Those that left data may explain it instead, unless a slave
+      // answers without sending any: it may take its outputs, and then another that takes none
+      // would stay hidden. Any other shortfall withholds everyone.
+      const bool dataTells = std::find(answersWithoutData_.begin(), answersWithoutData_.end(), true) ==
+                             answersWithoutData_.end();
+      const bool explainedByData = dataTells && wkc_ == workingCounterOf(Exchanging::ByData);
+      if (!explainedByData && wkc_ != workingCounterOf(Exchanging::ByAl)) {
+        if (!dataTells) readAgainWithoutData();
+        return;
+      }
       for (size_t i = 0; i < slaves_.size(); ++i) {
         const auto address = static_cast<uint16_t>(slaves_[i]->getAddress());
         if (!exchanging(address) || withoutData_[i]) continue;
@@ -316,6 +322,8 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     }
     // Reset working counter too low counter.
     workingCounterTooLowCounter_ = 0;
+    std::fill(answersWithoutData_.begin(), answersWithoutData_.end(), false);
+    askedWithoutData_ = false;
     // A slave recorded silent is back.
     if (wkc_ != previousWkc_ && std::any_of(slaves_.begin(), slaves_.end(), [this](const auto& slave) {
           return observedAL_[static_cast<uint16_t>(slave->getAddress())].load() == EC_STATE_NONE;
@@ -487,6 +495,9 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
           observe(address, silent ? uint32_t(EC_STATE_NONE) : kUnobservedAL);
         }
         if (observedAL_[address].load() == EC_STATE_NONE) suspects_[diagnosticSlave_] = true;
+        if (!replyLost)
+          answersWithoutData_[diagnosticSlave_] =
+              status == MailboxStatus::Success && askedWithoutData_ && exchanging(address);
         ++alReads_;
         // An answer from before the counter's last change leaves the slave due.
         if (!replyLost && !readBeforeChange_ && alDue_[diagnosticSlave_]) {
@@ -546,8 +557,21 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       const bool empty = !slaves_[i]->answered();
       changed = changed || empty != withoutData_[i];
       withoutData_[i] = empty;
+      if (empty) continue;
+      answersWithoutData_[i] = false;
+      if (i == diagnosticSlave_) askedWithoutData_ = false;
     }
     return changed;
+  }
+
+  // A loose contact may have closed just for the AL read. While that leaves the counter
+  // unexplained, the slave is read again.
+  void readAgainWithoutData() {
+    for (size_t i = 0; i < slaves_.size(); ++i) {
+      if (!answersWithoutData_[i] || alDue_[i]) continue;
+      alDue_[i] = true;
+      ++alReadsLeft_;
+    }
   }
 
   void serviceSweep() {
@@ -560,6 +584,8 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     const bool overdue = alReads_ >= kMaxSweepRounds * slaves_.size();
     if (alReadsLeft_ > 0 && !(overdue && alReads_ % 2 == 0)) {
       diagnosticSlave_ = nextAlRead();
+      // Not after a single empty frame: a lost one empties them all.
+      askedWithoutData_ = workingCounterTooLowCounter_ > 0 && withoutData_[diagnosticSlave_];
       submitDiagnostic(diagnosticSlave_, ECT_REG_ALSTAT, 6);
       return;
     }
@@ -1095,6 +1121,8 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       previousWkc_.reset();
       cyclesWithoutFrame_ = 0;
       std::fill(suspects_.begin(), suspects_.end(), false);
+      std::fill(answersWithoutData_.begin(), answersWithoutData_.end(), false);
+      askedWithoutData_ = false;
       roundCursor_ = suspectCursor_ = 0;
       diagnosticSweep_ = sweepDue_ = false;
       sweepEvidence_ = evidencePending_ = false;
@@ -1329,6 +1357,9 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   // Per slave index: to be read since the counter's last change; seen silent since OP.
   std::vector<bool> alDue_, suspects_;
   std::vector<bool> withoutData_; // left no data in the last short frame
+  // Found in SAFE-OP or OP by an AL read sent after it had left no data, and has left none since.
+  std::vector<bool> answersWithoutData_;
+  bool askedWithoutData_{false}; // the AL read in flight is such a read
   bool readBeforeChange_{false}; // the AL read in flight
   uint32_t turn_{1};             // xorshift state, never 0
   size_t diagnosticSlave_{0}, counterSlave_{0}, roundCursor_{0}, suspectCursor_{0};

@@ -1391,18 +1391,118 @@ TEST(BusCore, NeighborsFlappingTogetherWithholdNobodyElse) {
 
 // Slave 7 takes its outputs but sends nothing, slave 9 sends but takes none: the counter of one
 // lost slave. AL reads find both in OP, so nothing explains it and nobody may be trusted.
-TEST(BusCore, DataExplainsTheCounterOnlyUntilEverySlaveIsRead) {
+TEST(BusCore, ASlaveThatTakesNoOutputsDoesNotHideBehindOneThatSendsNothing) {
+  for (const bool third_flaps : {false, true}) {
+    SCOPED_TRACE(third_flaps);
+    Segment s;
+    s.run();
+    s.zeros = {7};
+    int handedOn = 0, longest = 0;
+    for (int i = 0; i < 1000; ++i) { // past several periodic sweeps
+      if (third_flaps && i % 10 == 0)
+        s.put(14, i % 20 ? kOp : kNone);
+      s.cycle(s.counter() - 3);
+      ASSERT_FALSE(s.delivered.count(7));
+      handedOn = s.delivered.count(9) ? handedOn + 1 : 0;
+      longest = std::max(longest, handedOn);
+      if (!third_flaps && i > Segment::kRound) {
+        ASSERT_TRUE(s.delivered.empty()) << i;
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(500)); // sweeps follow the clock
+    }
+    EXPECT_LE(longest, 10) << "the third one's rhythm";
+  }
+}
+
+TEST(BusCore, AMissedAlReadWithholdsOnlyItsOwnSlave) {
+  constexpr uint16_t kLost = 20, kMissed = 5;
   Segment s;
   s.run();
-  s.zeros = {7};
-  const int wkc = s.transport->expectedWorkingCounter() - 3;
-  for (int i = 0; i <= Segment::kRound; ++i) {
-    s.cycle(wkc);
-    ASSERT_FALSE(s.delivered.count(7));
+  s.put(kLost, kNone);
+  s.transport->mailbox_.silent.insert(kMissed); // its data keeps arriving
+  for (int i = 0; i < 400; ++i) {
+    if (s.bus->getSlaveALStatus(kMissed).state == kNone)
+      s.transport->mailbox_.silent.erase(kMissed);
+    s.cycle();
+    ASSERT_GE(s.delivered.size(), size_t{Segment::kSlaves - 2}) << i;
+    ASSERT_FALSE(s.delivered.count(kLost));
   }
-  for (int i = 0; i < Segment::kLossCycles; ++i) {
-    s.cycle(wkc);
-    ASSERT_TRUE(s.delivered.empty()) << i;
+  EXPECT_FALSE(s.transport->mailbox_.silent.count(kMissed)) << "never missed";
+}
+
+// The contact closed just for one read: by its AL state the slave is there, and it sends nothing.
+TEST(BusCore, AnAlReadThatReachesALostSlaveWithholdsTheOthersOnlyBriefly) {
+  constexpr uint16_t kLost = 20;
+  for (int reached = 0; reached < 5; ++reached) {
+    SCOPED_TRACE(reached);
+    Segment s;
+    s.run();
+    s.put(kLost, kNone);
+    auto& mailbox = s.transport->mailbox_;
+    int reads = 0;
+    mailbox.refuse = [&](uint16_t slave, uint16_t reg) {
+      if (slave == kLost && reg == 0x0130) {
+        if (reads++ == reached)
+          mailbox.silent.erase(kLost);
+        else
+          mailbox.silent.insert(kLost);
+      }
+      return false;
+    };
+    int withheld = 0;
+    for (int i = 0; i < 2000 && reads < reached + 3; ++i) {
+      s.cycle();
+      withheld += !s.everyoneElseDelivered({kLost});
+      std::this_thread::sleep_for(std::chrono::microseconds(500)); // sweeps follow the clock
+    }
+    EXPECT_GE(reads, reached + 3);
+    EXPECT_LE(withheld, Segment::kRound);
+    s.put(3, kNone);
+    EXPECT_EQ(s.cyclesWithheld({3, kLost}), 0) << "found silent, it is forgotten";
+  }
+}
+
+// A lost frame empties every slave's inputs. One that answered in that cycle and is lost in the
+// next has not answered without sending data.
+TEST(BusCore, ALostFrameMakesNoSlaveOneThatAnswersWithoutData) {
+  constexpr uint16_t kLost = 20;
+  for (int into = 0; into < Segment::kSlaves; ++into) {
+    SCOPED_TRACE(into);
+    Segment s;
+    s.run();
+    s.put(kLost, kNone);
+    for (int i = 0; i <= into; ++i)
+      s.cycle();
+    s.cycle(-1);
+    const auto& mailbox = s.transport->mailbox_;
+    if (!mailbox.flight || mailbox.reg != 0x0130 || mailbox.slave == kLost)
+      continue;
+    const uint16_t read = mailbox.slave;
+    s.put(read, kNone);
+    EXPECT_EQ(s.cyclesWithheld({kLost, read}), 0) << read;
+  }
+}
+
+TEST(BusCore, DataAFullCounterOrANewStartForgetsWhoAnsweredWithoutData) {
+  enum class After { Data, FullCounter, Restart };
+  for (const auto after : {After::Data, After::FullCounter, After::Restart}) {
+    SCOPED_TRACE(static_cast<int>(after));
+    Segment s;
+    s.run();
+    s.zeros = {7};
+    for (int i = 0; i < 2 * Segment::kRound; ++i)
+      s.cycle(s.transport->expectedWorkingCounter() - 3);
+    ASSERT_TRUE(s.delivered.empty());
+    if (after == After::Restart) {
+      s.bus->setState(ETHERCAT_SM_STATE::SAFE_OP);
+      s.activate();
+    } else if (after == After::FullCounter) {
+      s.cycle(s.transport->expectedWorkingCounter());
+    }
+    const uint16_t lost = after == After::Data ? 20 : 7;
+    s.zeros.clear();
+    s.put(lost, kNone);
+    EXPECT_EQ(s.cyclesWithheld({lost}), 0);
   }
 }
 
