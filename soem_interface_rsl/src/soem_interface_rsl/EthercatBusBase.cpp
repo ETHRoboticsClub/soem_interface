@@ -295,8 +295,8 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       previousWkc_ = wkc_;
       reportWorkingCounter(expectedWorkingCounter);
       // One slave lost in the frame in which another returns leaves the sum as it was: a slave
-      // that newly left no data has every slave read again, also if a sweep runs already.
-      if (noteSlavesWithoutData()) requestSweep();
+      // that starts or stops leaving data has every slave read again, also if a sweep runs already.
+      if (slavesWithDataChanged()) requestSweep();
       // The working counter is one sum over the frame. When it equals exactly
       // what the slaves the AL sweep sees exchanging contribute, their data is
       // valid and only the others are withheld: one rebooted or unpowered slave
@@ -304,11 +304,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       if (wkc_ != exchangingWorkingCounter()) return;
       for (size_t i = 0; i < slaves_.size(); ++i) {
         const auto address = static_cast<uint16_t>(slaves_[i]->getAddress());
-        if (!exchanging(address)) continue;
-        if (withoutData_[i]) {
-          suspects_[i] = true;
-          continue;
-        }
+        if (!exchanging(address) || withoutData_[i]) continue;
         slaves_[i]->updateRead();
         std::lock_guard<std::mutex> guard(sourceTimeMutex_);
         processDataSourceTimes_[address] = sourceTime;
@@ -317,7 +313,6 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     }
     // Reset working counter too low counter.
     workingCounterTooLowCounter_ = 0;
-    std::fill(withoutData_.begin(), withoutData_.end(), false);
     // A slave recorded silent is back.
     if (wkc_ != previousWkc_ && std::any_of(slaves_.begin(), slaves_.end(), [this](const auto& slave) {
           return observedAL_[static_cast<uint16_t>(slave->getAddress())].load() == EC_STATE_NONE;
@@ -541,17 +536,15 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     else startSweep();
   }
 
-  // Whether a slave taken as exchanging left no data that did in the last frame. A frame that
-  // did not come back says nothing about any slave.
-  bool noteSlavesWithoutData() {
-    if (wkc_ <= 0) return false;
-    bool any = false;
+  // Asks every slave, also those recorded silent: two of them may swap before they are read.
+  bool slavesWithDataChanged() {
+    bool changed = false;
     for (size_t i = 0; i < slaves_.size(); ++i) {
-      const bool empty = exchanging(static_cast<uint16_t>(slaves_[i]->getAddress())) && !slaves_[i]->answered();
-      any = any || (empty && !withoutData_[i]);
+      const bool empty = !slaves_[i]->answered();
+      changed = changed || empty != withoutData_[i];
       withoutData_[i] = empty;
     }
-    return any;
+    return changed;
   }
 
   void serviceSweep() {
@@ -580,9 +573,9 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     sweepDue_ = cut;
   }
 
-  // Slaves once seen silent come first, taking turns with the round over the others. Whose turn
-  // it is follows no period, or a flapping slave could stay in step with its reads and be
-  // recorded wrong each time.
+  // Slaves once seen silent, or without data now, come first, taking turns with the round over
+  // the others. Whose turn it is follows no period, or a flapping slave could stay in step with
+  // its reads and be recorded wrong each time.
   size_t nextAlRead() {
     turn_ ^= turn_ << 13;
     turn_ ^= turn_ >> 17;
@@ -603,7 +596,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   size_t nextDue(size_t first, bool suspectsOnly) const {
     for (size_t step = 0; step < slaves_.size(); ++step) {
       const size_t i = (first + step) % slaves_.size();
-      if (alDue_[i] && (!suspectsOnly || suspects_[i])) return i;
+      if (alDue_[i] && (!suspectsOnly || suspects_[i] || withoutData_[i])) return i;
     }
     return slaves_.size();
   }
@@ -1095,7 +1088,6 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       exchangedSinceAl_.fill(false);
       previousWkc_.reset();
       cyclesWithoutFrame_ = 0;
-      std::fill(withoutData_.begin(), withoutData_.end(), false);
       std::fill(suspects_.begin(), suspects_.end(), false);
       roundCursor_ = suspectCursor_ = 0;
       diagnosticSweep_ = sweepDue_ = false;
@@ -1330,7 +1322,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   size_t alReads_{0}, alReadsLeft_{0};
   // Per slave index: to be read since the counter's last change; seen silent since OP.
   std::vector<bool> alDue_, suspects_;
-  std::vector<bool> withoutData_; // taken as exchanging, but left no data in the last frame
+  std::vector<bool> withoutData_; // left no data in the last short frame
   bool readBeforeChange_{false}; // the AL read in flight
   uint32_t turn_{1};             // xorshift state, never 0
   size_t diagnosticSlave_{0}, counterSlave_{0}, roundCursor_{0}, suspectCursor_{0};

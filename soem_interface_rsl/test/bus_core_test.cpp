@@ -1080,9 +1080,57 @@ TEST(BusCore, ASwapDuringTheSweepIsFoundWithinTheLossTimeout) {
         }
     RecordProperty(reply_lost ? "withheld_reply_lost" : "withheld", longest);
     if (!reply_lost) {
-      EXPECT_LE(longest, Segment::kRound);
+      EXPECT_LE(longest, Segment::kRound / 2) << "the slaves without data are read first";
     }
   }
+}
+
+// Both drives of the swap are still recorded silent: neither counts as exchanging.
+TEST(BusCore, ASwapOfTwoSlavesRecordedSilentIsFoundWithinTheLossTimeout) {
+  for (uint16_t back = 1; back <= Segment::kSlaves; back += 2)
+    for (uint16_t other = 2; other <= Segment::kSlaves; other += 2)
+      for (int after = 1; after <= 10; ++after) {
+        SCOPED_TRACE(std::to_string(back) + " returns, " + std::to_string(after) +
+                     " cycles later " + std::to_string(other) + " does as it drops out again");
+        Segment s;
+        s.run();
+        s.put(back, kNone);
+        s.put(other, kNone);
+        for (int i = 0; i < 200; ++i)
+          s.cycle();
+        ASSERT_TRUE(s.everyoneElseDelivered({back, other}));
+        s.put(back, kOp);
+        for (int i = 0; i < after; ++i)
+          s.cycle();
+        s.put(back, kNone);
+        s.put(other, kOp);
+        int withheld = 0;
+        for (int i = 0; i < 2 * Segment::kLossCycles; ++i) {
+          s.cycle();
+          ASSERT_FALSE(s.delivered.count(back)) << "cycle " << i;
+          withheld = s.delivered.count(back == 11 ? 13 : 11) ? 0 : withheld + 1;
+          ASSERT_LE(withheld, Segment::kRound);
+        }
+        EXPECT_TRUE(s.everyoneElseDelivered({back}));
+      }
+}
+
+// Two slaves return in SAFE-OP as a third falls to it: +1 +1 -2. Nobody newly lacks data.
+TEST(BusCore, SlavesThatReturnBehindAnUnchangedCounterAreReadAtOnce) {
+  Segment s;
+  s.run();
+  s.put(3, kNone);
+  s.put(8, kNone);
+  for (int i = 0; i < 200; ++i)
+    s.cycle();
+  const int before = s.counter();
+  for (const uint16_t slave : {3, 8, 15})
+    s.put(slave, kSafeOp);
+  ASSERT_EQ(s.counter(), before);
+  int cycles = 0;
+  for (; cycles < Segment::kLossCycles && !s.everyoneElseDelivered({}); ++cycles)
+    s.cycle();
+  EXPECT_LE(cycles, Segment::kRound);
 }
 
 // What a wrong assumption about a drive costs: a slave that answers with only zeros is withheld
