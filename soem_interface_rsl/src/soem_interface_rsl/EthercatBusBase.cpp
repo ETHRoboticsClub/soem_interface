@@ -182,6 +182,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       suspects_.assign(slaves_.size(), false);
       withoutData_.assign(slaves_.size(), false);
       answersWithoutData_.assign(slaves_.size(), false);
+      missedOnce_.assign(slaves_.size(), false);
       recordedCounters_.assign(slaves_.size(), {});
       nSlaves_ = slaves_.size();
       initlialized_ = true;
@@ -308,9 +309,16 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
                              answersWithoutData_.end();
       const bool explainedByData = dataTells && wkc_ == workingCounterOf(Exchanging::ByData);
       if (!explainedByData && wkc_ != workingCounterOf(Exchanging::ByAl)) {
+        // Every slave is read, but one may have changed after its read: once more at once, and
+        // after that at the sweep's period.
+        if (alReadsLeft_ == 0 && !sweptAgain_) {
+          sweptAgain_ = true;
+          requestSweep();
+        }
         if (!dataTells) readAgainWithoutData();
         return;
       }
+      sweptAgain_ = false;
       for (size_t i = 0; i < slaves_.size(); ++i) {
         const auto address = static_cast<uint16_t>(slaves_[i]->getAddress());
         if (!exchanging(address) || withoutData_[i]) continue;
@@ -323,7 +331,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     // Reset working counter too low counter.
     workingCounterTooLowCounter_ = 0;
     std::fill(answersWithoutData_.begin(), answersWithoutData_.end(), false);
-    askedWithoutData_ = false;
+    askedWithoutData_ = sweptAgain_ = false;
     // A slave recorded silent is back.
     if (wkc_ != previousWkc_ && std::any_of(slaves_.begin(), slaves_.end(), [this](const auto& slave) {
           return observedAL_[static_cast<uint16_t>(slave->getAddress())].load() == EC_STATE_NONE;
@@ -482,7 +490,12 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
         // A read that was not sent, or whose reply did not come back, says nothing about the
         // slave: its last record stands and it stays due. On a dead link it is silence.
         const bool unanswered = status == MailboxStatus::Timeout || status == MailboxStatus::NotSent;
-        const bool replyLost = unanswered && cyclesWithoutFrame_ < EthercatBusBase::kLinkDownCycles;
+        // One silent read of a slave that answers without data may be a miss, and with that slave
+        // counted as gone another that takes no outputs would be trusted: the second counts.
+        const bool missed = status == MailboxStatus::TransportError && answersWithoutData_[diagnosticSlave_] &&
+                            !missedOnce_[diagnosticSlave_];
+        if (!unanswered) missedOnce_[diagnosticSlave_] = missed;
+        const bool replyLost = missed || (unanswered && cyclesWithoutFrame_ < EthercatBusBase::kLinkDownCycles);
         if (status == MailboxStatus::Success) {
           const auto& data = diagnosticRequest_->registers;
           const AlStatus observed{static_cast<uint16_t>(data[0] | (uint16_t(data[1]) << 8)),
@@ -1124,7 +1137,8 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       cyclesWithoutFrame_ = 0;
       std::fill(suspects_.begin(), suspects_.end(), false);
       std::fill(answersWithoutData_.begin(), answersWithoutData_.end(), false);
-      askedWithoutData_ = false;
+      std::fill(missedOnce_.begin(), missedOnce_.end(), false);
+      askedWithoutData_ = sweptAgain_ = false;
       roundCursor_ = suspectCursor_ = 0;
       diagnosticSweep_ = sweepDue_ = false;
       sweepEvidence_ = evidencePending_ = false;
@@ -1360,7 +1374,8 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   std::vector<bool> alDue_, suspects_;
   std::vector<bool> withoutData_; // left no data in the last short frame
   // Found in SAFE-OP or OP by an AL read sent after it had left no data, and has left none since.
-  std::vector<bool> answersWithoutData_;
+  std::vector<bool> answersWithoutData_, missedOnce_; // missedOnce_: its last AL read was silent
+  bool sweptAgain_{false}; // every slave was read once more for a counter still unexplained
   bool askedWithoutData_{false}; // the AL read in flight is such a read
   bool readBeforeChange_{false}; // the AL read in flight
   uint32_t turn_{1};             // xorshift state, never 0

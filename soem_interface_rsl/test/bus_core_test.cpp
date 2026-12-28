@@ -1414,6 +1414,105 @@ TEST(BusCore, ASlaveThatTakesNoOutputsDoesNotHideBehindOneThatSendsNothing) {
   }
 }
 
+// Slaves 7 and 9 as above. Reads that miss slave 7, never two in a row, must not
+// make it the lost one.
+TEST(BusCore, MissedReadsOfASlaveWithoutDataHandNoHiddenOneOn) {
+  constexpr uint16_t kSendsNothing = 7;
+  for (int missed = 2; missed < 8; ++missed) {
+    SCOPED_TRACE(missed);
+    Segment s;
+    s.run();
+    s.zeros = {kSendsNothing};
+    auto& mailbox = s.transport->mailbox_;
+    int reads = 0;
+    mailbox.refuse = [&](uint16_t slave, uint16_t reg) {
+      if (slave == kSendsNothing && reg == 0x0130) {
+        const int read = reads++;
+        if (read == missed || read == missed + 2)
+          mailbox.silent.insert(kSendsNothing);
+        else
+          mailbox.silent.erase(kSendsNothing);
+      }
+      return false;
+    };
+    for (int i = 0; i < 400; ++i) {
+      s.cycle(s.transport->expectedWorkingCounter() - 3);
+      if (i > Segment::kRound) {
+        ASSERT_TRUE(s.delivered.empty()) << i;
+      }
+    }
+    EXPECT_GT(reads, missed + 3);
+  }
+}
+
+// Both send data and the counter stays as it was, so only AL reads after the swap explain it.
+TEST(BusCore, ASwapOfSafeOpAndOpDuringASweepIsFoundWithinTheLossTimeout) {
+  constexpr uint16_t kLost = 20;
+  for (const uint16_t rises : {1, 9, 25})
+    for (const uint16_t falls : {2, 14, 22})
+      for (int into = 0; into <= Segment::kRound; ++into) {
+        SCOPED_TRACE(std::to_string(rises) + " to OP, " + std::to_string(falls) +
+                     " to SAFE-OP, cycle " + std::to_string(into));
+        Segment s;
+        s.run();
+        s.put(rises, kSafeOp);
+        for (int i = 0; i < 4 * Segment::kRound; ++i)
+          s.cycle();
+        s.put(kLost, kNone);
+        for (int i = 0; i < into; ++i)
+          s.cycle();
+        s.put(rises, kOp);
+        s.put(falls, kSafeOp);
+        int withheld = 0, longest = 0;
+        for (int i = 0; i < 3 * Segment::kLossCycles; ++i) {
+          s.cycle();
+          withheld = s.everyoneElseDelivered({kLost}) ? 0 : withheld + 1;
+          longest = std::max(longest, withheld);
+        }
+        ASSERT_LE(longest, Segment::kRound);
+      }
+}
+
+// As above, once more after the first shortfall was explained, or ended before it was.
+TEST(BusCore, EveryShortfallGetsItsExtraRoundOfAlReads) {
+  constexpr uint16_t kLost = 20, kRises = 9, kFalls = 2;
+  for (int until = 0; until <= 3 * Segment::kRound; until += 3)
+    for (const bool full : {false, true})
+      for (int into = 0; into <= Segment::kRound; into += 2) {
+        if (!full && until < 2 * Segment::kRound)
+          continue; // the first swap is not explained yet
+        SCOPED_TRACE(std::to_string(until) + (full ? " cycles, full, cycle " : " cycles, cycle ") +
+                     std::to_string(into));
+        Segment s;
+        s.run();
+        int withheld = 0, longest = 0;
+        for (const bool second : {false, true}) {
+          s.put(kFalls, kOp);
+          s.put(kRises, kSafeOp);
+          for (int i = 0; i < (second && full ? 0 : 4 * Segment::kRound); ++i)
+            s.cycle();
+          s.put(kLost, kNone);
+          for (int i = 0; i < into; ++i)
+            s.cycle();
+          s.put(kRises, kOp);
+          s.put(kFalls, kSafeOp);
+          withheld = longest = 0;
+          for (int i = 0; i < (second ? 3 * Segment::kLossCycles : until); ++i) {
+            s.cycle();
+            withheld = s.everyoneElseDelivered({kLost}) ? 0 : withheld + 1;
+            longest = std::max(longest, withheld);
+          }
+          s.put(kLost, kOp);
+          if (full) {
+            s.put(kFalls, kOp);
+            for (int i = 0; i < Segment::kRound; ++i)
+              s.cycle();
+          }
+        }
+        ASSERT_LT(longest, Segment::kLossCycles);
+      }
+}
+
 TEST(BusCore, AMissedAlReadWithholdsOnlyItsOwnSlave) {
   constexpr uint16_t kLost = 20, kMissed = 5;
   Segment s;
