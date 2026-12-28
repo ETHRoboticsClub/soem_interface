@@ -300,8 +300,11 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       // The working counter is one sum over the frame. When it equals exactly
       // what the slaves the AL sweep sees exchanging contribute, their data is
       // valid and only the others are withheld: one rebooted or unpowered slave
-      // does not stale the whole bus. Any other shortfall withholds everyone.
-      if (wkc_ != exchangingWorkingCounter()) return;
+      // does not stale the whole bus. Until the sweep has read every slave, those that left
+      // data may explain the counter instead; after it only the AL answers may, or a slave that
+      // takes no outputs could stay hidden. Any other shortfall withholds everyone.
+      const bool explainedByData = alReadsLeft_ > 0 && wkc_ == workingCounterOf(Exchanging::ByData);
+      if (!explainedByData && wkc_ != workingCounterOf(Exchanging::ByAl)) return;
       for (size_t i = 0; i < slaves_.size(); ++i) {
         const auto address = static_cast<uint16_t>(slaves_[i]->getAddress());
         if (!exchanging(address) || withoutData_[i]) continue;
@@ -648,16 +651,19 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     return state == EC_STATE_SAFE_OP || state == EC_STATE_OPERATIONAL;
   }
 
-  // The working counter the slaves seen exchanging produce, as SOEM's expected working
-  // counter counts them: 2 for outputs and 1 for inputs each. A slave in SAFE-OP takes no
-  // outputs and adds only its inputs' 1.
-  int exchangingWorkingCounter() {
+  // Which slaves exchange is told by the AL answers, or by who left data in this frame.
+  enum class Exchanging { ByAl, ByData };
+
+  // The working counter those slaves produce, as SOEM's expected working counter counts them:
+  // 2 for outputs and 1 for inputs each. A slave in SAFE-OP takes no outputs and adds only its
+  // inputs' 1.
+  int workingCounterOf(Exchanging rule) const {
     int wkc = 0;
-    for (const auto& slave : slaves_) {
-      const auto address = static_cast<uint16_t>(slave->getAddress());
-      if (!exchanging(address)) continue;
+    for (size_t i = 0; i < slaves_.size(); ++i) {
+      const auto address = static_cast<uint16_t>(slaves_[i]->getAddress());
+      if (rule == Exchanging::ByData ? withoutData_[i] : !exchanging(address)) continue;
       const uint32_t observed = judgedAl(address);
-      const bool takesOutputs = observed == kUnobservedAL || (observed & 0x0f) == EC_STATE_OPERATIONAL;
+      const bool takesOutputs = observed == kUnobservedAL || (observed & 0x0f) != EC_STATE_SAFE_OP;
       wkc += (takesOutputs && transport_->outputs(address).size > 0 ? 2 : 0) +
              (transport_->inputs(address).size > 0 ? 1 : 0);
     }

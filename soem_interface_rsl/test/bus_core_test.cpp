@@ -1361,13 +1361,94 @@ TEST(BusCore, NoFlappingRhythmWithholdsTheOthersPastTheLossTimeout) {
       }
 }
 
+// A connector that works loose in the middle of the chain takes several slaves with it.
+TEST(BusCore, NeighborsFlappingTogetherWithholdNobodyElse) {
+  constexpr uint16_t kFirst = 3, kLost = 20;
+  for (const int neighbors : {5, 12})
+    for (int off = 1; off <= 60; off += 5)
+      for (int on = 1; on <= 60; on += 5) {
+        SCOPED_TRACE(std::to_string(neighbors) + " neighbors, " + std::to_string(on) +
+                     " cycles on, " + std::to_string(off) + " off");
+        Segment s;
+        s.run();
+        s.put(kLost, kNone);
+        ASSERT_LE(s.cyclesWithheld({kLost}), Segment::kRound);
+        int withheld = 0, longest = 0;
+        for (int i = 0; i < 800; ++i) {
+          const int phase = i % (on + off);
+          if (phase == 0 || phase == off)
+            for (int n = 0; n < neighbors; ++n)
+              s.put(static_cast<uint16_t>(kFirst + n), phase == 0 ? kNone : kOp);
+          s.cycle();
+          for (const auto slave : s.delivered)
+            ASSERT_FALSE(s.fallen.count(slave)) << "data for silent slave " << slave;
+          withheld = s.delivered.count(1) && s.delivered.count(kLost + 1) ? 0 : withheld + 1;
+          longest = std::max(longest, withheld);
+        }
+        ASSERT_EQ(longest, 0) << "their data says who is there";
+      }
+}
+
+// Slave 7 takes its outputs but sends nothing, slave 9 sends but takes none: the counter of one
+// lost slave. AL reads find both in OP, so nothing explains it and nobody may be trusted.
+TEST(BusCore, DataExplainsTheCounterOnlyUntilEverySlaveIsRead) {
+  Segment s;
+  s.run();
+  s.zeros = {7};
+  const int wkc = s.transport->expectedWorkingCounter() - 3;
+  for (int i = 0; i <= Segment::kRound; ++i) {
+    s.cycle(wkc);
+    ASSERT_FALSE(s.delivered.count(7));
+  }
+  for (int i = 0; i < Segment::kLossCycles; ++i) {
+    s.cycle(wkc);
+    ASSERT_TRUE(s.delivered.empty()) << i;
+  }
+}
+
+TEST(BusCore, ASlaveRecordedSilentIsHandedOnOnlyAfterItsAlRead) {
+  Segment s;
+  s.run();
+  s.put(20, kNone);
+  s.put(5, kNone);
+  for (int i = 0; i < 4 * Segment::kRound; ++i)
+    s.cycle();
+  ASSERT_EQ(s.bus->getSlaveALStatus(5).state, kNone);
+  s.put(5, kOp);
+  for (int i = 0; i <= Segment::kRound; ++i) {
+    const bool silent = s.bus->getSlaveALStatus(5).state == kNone;
+    s.cycle();
+    EXPECT_GE(s.delivered.size(), size_t{Segment::kSlaves - 2}) << "the others wait for nothing";
+    if (silent && s.bus->getSlaveALStatus(5).state == kNone) {
+      EXPECT_FALSE(s.delivered.count(5));
+    }
+  }
+  EXPECT_TRUE(s.everyoneElseDelivered({20}));
+}
+
+// Only the outputs' datagram came back, with a counter that happens to match.
+TEST(BusCore, AMatchingCounterWithoutInputsHandsNothingOn) {
+  for (const int settle : {0, 2 * Segment::kRound}) {
+    Segment s;
+    s.run();
+    s.put(20, kNone);
+    for (int i = 0; i < settle; ++i)
+      s.cycle();
+    for (uint16_t slave = 1; slave <= Segment::kSlaves; ++slave)
+      s.zeros.insert(slave);
+    s.cycle();
+    EXPECT_TRUE(s.delivered.empty()) << settle;
+  }
+}
+
 TEST(BusCore, AReturnedSlavesSilenceIsReadAgainAtOnce) {
   for (uint16_t slave = 1; slave <= Segment::kSlaves; ++slave) {
     SCOPED_TRACE(slave);
     Segment s;
     s.run();
     s.put(slave, kNone);
-    ASSERT_LE(s.cyclesWithheld({slave}), Segment::kRound);
+    for (int i = 0; i < Segment::kRound; ++i) // the others' data does not wait for the read
+      s.cycle();
     ASSERT_EQ(s.bus->getSlaveALStatus(slave).state, kNone);
     s.put(slave, kOp);
     int cycles = 0;
