@@ -72,11 +72,20 @@ clients also require matching readback before declaring a pair applied.
 Synchronous SDO calls are for startup/configuration outside OP and return failure
 in OP. Leaving OP cancels pending requests. A lost status read
 is sent again. A lost mailbox write or read ends the request with `TransportError`, and the caller
-decides whether to ask again: the next request empties the read mailbox first and has its own
-mailbox counter, so a late reply to the old one is dropped. A slave that takes two requests in a
-row and answers neither within their 700 ms, while it answers the status reads, gets no further
-SDO until the bus is recreated and initialized; other slaves and PDO exchange continue, and a
-SAFE_OP/OP toggle does not change that. Callers must retain an unknown/failed
+decides whether to ask again. A reply is taken by its service, command, object and subindex. Its
+counter is ignored, because a slave may number its replies itself. After a request without an
+answer, and after every change to OP, a reply to it may still come and look like the next
+request's. So the next request first reads a constant object (0x1000 or 0x1018:01 to :03, in turn):
+a slave answers in order, and once that answer is there no older one can follow. Do not read these
+objects through `requestSdo`. Both share the 700 ms; if the read took more than half of them, the
+request ends as `NotSent`.
+
+A slave that takes two requests in a row and answers neither within their 700 ms, while it answers
+the status reads, gets no further SDO until the bus is recreated and initialized; other slaves and
+PDO exchange continue, and a SAFE_OP/OP toggle does not change that. `Timeout` means that the slave
+answered the status reads to the end but not the request. While it may still be storing its
+parameters (0x1010, at most `kLongestSave` or until it answers anything), the request ends as `Busy`
+instead and does not count. Callers must retain an unknown/failed
 result, never treat cancellation or timeout as proof that a write did not happen.
 The 700 ms lifetime is SOEM's existing mailbox timeout, not a cyclic wait. It counts from the
 request's first datagram; one that waited as long for its turn ends as `NotSent`. The

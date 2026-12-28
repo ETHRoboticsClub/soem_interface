@@ -1,7 +1,10 @@
 #include <soem_interface_rsl/AsyncMailbox.hpp>
 #include <cassert>
 #include <cstring>
+#include <deque>
 #include <map>
+#include <optional>
+#include <random>
 using namespace soem_interface_rsl;
 struct Wire : MailboxTransport {
   bool flight=false, frozen=false, pending=false, unrelated=false, badSize=false, abort=false, badWkc=false, counting=false;
@@ -13,7 +16,6 @@ struct Wire : MailboxTransport {
   // counter comes back 0, or nothing does.
   int loseAt=-1; bool reached=false, vanishes=false, gone=false;
   bool mute=false;       // the slave takes requests and answers none
-  bool stale=false;      // the slave still has a reply to the request before the last one
   uint16_t reg=0, size=0, object=0; uint8_t sub=0, count=0;
   bool write=false, upload=false;
   int polls=0, submissions=0;
@@ -58,8 +60,8 @@ struct Wire : MailboxTransport {
       }
       pending=!mute;
     }else if(reg==0x1100){
-      assert(pending);pending=stale;
-      data[0]=10;data[5]=3|((stale?(count+5)%7+1:count)<<4);data[7]=0x30;stale=false;
+      assert(pending);pending=false;
+      data[0]=10;data[5]=3|(count<<4);data[7]=0x30;
       data[8]=abort?0x80:(upload?(object==0x603f?0x4b:0x43):0x60);
       if(badSize)data[8]=0x4f;
       data[9]=object;data[10]=object>>8;data[11]=sub;
@@ -74,6 +76,13 @@ struct Wire : MailboxTransport {
   void cancel() override {flight=counting=gone=false;}
   bool abandon() override {if(holdsReplies){++abandoned;cancel();}return holdsReplies;}
 };
+// The first request of a slave after enable() reads its identity first; the tests that count
+// datagrams start after it.
+void drive(AsyncMailbox& box, Wire& wire, MailboxRequest::Ptr request);
+void settle(AsyncMailbox& box, Wire& wire, uint16_t slave){
+  auto first=box.submit(MailboxRequest::Kind::Read,slave,0x603f,0,2);
+  drive(box,wire,first);assert(first->status==MailboxStatus::Success);
+}
 void drive(AsyncMailbox& box, Wire& wire, MailboxRequest::Ptr request){
   for(int i=0;i<200 && request->status==MailboxStatus::Pending;++i){
     int polls=wire.polls,submissions=wire.submissions;box.tick();
@@ -87,7 +96,10 @@ void replies();
 void losses();
 void silence();
 void queueing();
-int main(){lifecycle();replies();losses();silence();queueing();}
+void drives();
+void saving();
+void leftovers();
+int main(){lifecycle();replies();losses();silence();queueing();drives();saving();leftovers();}
 void lifecycle(){
   Wire wire;AsyncMailbox box(wire);box.enable(2);
   auto write=box.submit(MailboxRequest::Kind::Write,1,0x34c6,1,4,0x12345678);
@@ -98,6 +110,7 @@ void lifecycle(){
   // SM1 reply check, reply); a slave that answers at once costs one cyclic
   // update per datagram, and a queued transaction starts in the update the
   // previous one completes.
+  settle(box,wire,2);
   {
     const int polls=wire.polls,submissions=wire.submissions;
     auto first=box.submit(MailboxRequest::Kind::Read,1,0x34c6,1,4);
@@ -185,7 +198,7 @@ void replies(){
     assert(wire.submissions-submissions==(repeatable||sdo?1:0) && wire.abandoned-abandoned==(repeatable||sdo?1:0));
     for(int i=0;i<200 && !repeatable && !sdo;++i){box.tick();assert(lost->status==MailboxStatus::Pending);}
     box.tick(AsyncMailbox::Clock::now()+std::chrono::seconds(1));
-    assert(lost->status==MailboxStatus::Timeout);
+    assert(lost->status==(sdo?MailboxStatus::TransportError:MailboxStatus::Timeout));
     drive(box,wire,next);
     box.disable();wire.frozen=false;box.enable(2);
   }
@@ -202,6 +215,7 @@ void replies(){
     auto unsent=box.submit(kind,kind==Kind::Count?0:2,0x0130,0,2);box.tick();
     assert(unsent->status==MailboxStatus::NotSent && !wire.flight);
   }
+  settle(box,wire,2);
   auto usable=box.submit(Kind::Read,2,0x603f,0,2);
   wire.refuseAt=wire.submissions+3; // SM1 check, SM0 check, request, SM1 check
   drive(box,wire,usable);assert(usable->status==MailboxStatus::TransportError);
@@ -215,7 +229,7 @@ void losses(){
   constexpr int kRequest=2, kReply=4;
   for(bool vanishes : {false, true})for(bool reached : {false, true})for(int datagram=0;datagram<5;++datagram){
     Wire wire;AsyncMailbox box(wire);box.enable(1);
-    wire.vanishes=vanishes;wire.reached=reached;
+    settle(box,wire,1);wire.vanishes=vanishes;wire.reached=reached;
     for(int round=0;round<4;++round){ // any number of them
       wire.loseAt=wire.submissions+datagram;
       auto write=box.submit(Kind::Write,1,0x34c6,1,4,round);
@@ -227,19 +241,6 @@ void losses(){
       auto read=box.submit(Kind::Read,1,0x34c6,1,4);
       drive(box,wire,read);assert(read->status==MailboxStatus::Success && read->value==uint32_t(round));
     }
-  }
-  // The reply to a request given up arrives after the next one's drain: its counter tells.
-  {
-    Wire wire;AsyncMailbox box(wire);box.enable(1);
-    wire.objects[{0x34c6,1}]=7;
-    wire.loseAt=wire.submissions+kRequest;
-    auto lost=box.submit(Kind::Read,1,0x34c6,1,4);
-    drive(box,wire,lost);assert(lost->status==MailboxStatus::TransportError);
-    auto next=box.submit(Kind::Read,1,0x34c6,1,4);
-    while(!wire.pending)box.tick();
-    wire.stale=true;const int polls=wire.polls;
-    drive(box,wire,next);
-    assert(next->status==MailboxStatus::Success && next->value==7 && wire.polls-polls==4);
   }
   // A slave that answers no status read is given up fast, and is used again.
   {
@@ -286,7 +287,7 @@ void silence(){
     auto unanswered=box.submit(Kind::Write,1,0x34c6,1,4,1);
     for(int i=0;i<20;++i)box.tick();
     wire.frozen=true;
-    age(box,unanswered);assert(unanswered->status==MailboxStatus::Timeout);
+    age(box,unanswered);assert(unanswered->status==MailboxStatus::TransportError);
     wire.frozen=wire.mute=false;
   }
   auto usable=box.submit(Kind::Read,1,0x34c6,1,4);
@@ -305,6 +306,159 @@ void queueing(){
   // Behind another for 600 ms: all of its own time is left.
   auto third=box.submit(Kind::Write,2,0x34c6,1,4,1);
   assert(age(box,third,std::chrono::milliseconds(600))>=AsyncMailbox::kTimeout && third->status==MailboxStatus::Timeout);
+}
+
+// A drive's mailbox server: one request at a time, in order, each answered `latency` cycles after
+// it was taken. ETG.1000.4 leaves the numbering of the replies to the slave.
+struct Drive : MailboxTransport {
+  enum class Counter { Copied, Own };
+  Counter counter=Counter::Copied;
+  bool emergencies=false;  // one before every reply
+  int latency=0, saveCycles=0;
+  bool mute=false;
+  std::map<std::pair<uint16_t,uint8_t>,uint32_t> objects{{{0x1018,1},0xfb},{{0x1018,2},1},{{0x1018,3},2}};
+  int executed=0;
+  using Message=std::array<uint8_t,16>;
+  std::optional<Message> request, working; // SM0, and the one being executed
+  int left=0;
+  std::deque<Message> replies;
+  std::optional<Message> full;             // SM1
+  uint8_t master=0, own=0;
+  // The datagram under way, and what becomes of it.
+  bool flight=false, write=false; uint16_t reg=0, size=0; Message tx{};
+  enum class Loss { None, Request, Reply, Vanishes }; // before the slave, after it, without a frame
+  Loss loss=Loss::None;
+  MailboxEndpoint endpoint(uint16_t) const override {return {0x1000,128,0x1100,128};}
+  uint8_t nextCounter(uint16_t) override {return master=master%7+1;}
+  bool start(uint16_t,uint16_t r,bool w,const uint8_t* data,uint16_t n) override {
+    assert(!flight);flight=true;reg=r;write=w;size=n;
+    if(w)std::copy_n(data,16,tx.begin());
+    return true;
+  }
+  bool startCount(uint16_t) override {return false;}
+  void cancel() override {flight=false;}
+  bool abandon() override {cancel();return true;}
+  int poll(uint8_t* data) override {
+    assert(flight);
+    if(loss==Loss::Vanishes)return -1;
+    flight=false;
+    if(loss==Loss::Request)return 0;
+    std::fill_n(data,size,0);int wkc=1;
+    if(reg==0x080d)data[0]=full?8:0;
+    else if(reg==0x0805)data[0]=request?8:0;
+    else if(reg==0x1000){if(request)wkc=0;else request=tx;}
+    else if(reg==0x1100){if(!full)wkc=0;else{std::copy(full->begin(),full->end(),data);full.reset();}}
+    return loss==Loss::Reply?0:wkc;
+  }
+  void queue(Message m,uint8_t copied){
+    own=own%7+1;m[5]=3|((counter==Counter::Own?own:copied)<<4);replies.push_back(m);
+  }
+  void execute(const Message& r){
+    const std::pair<uint16_t,uint8_t> object{uint16_t(r[9]|(r[10]<<8)),r[11]};
+    Message m{};m[0]=10;m[7]=0x30;m[9]=r[9];m[10]=r[10];m[11]=r[11];
+    ++executed;
+    if(r[8]==0x40){
+      m[8]=0x43;const uint32_t v=objects[object];
+      for(int i=0;i<4;++i)m[12+i]=v>>(8*i);
+    }else{
+      m[8]=0x60;objects[object]=r[12]|(r[13]<<8)|(r[14]<<16)|(uint32_t(r[15])<<24);
+    }
+    if(emergencies){Message e{};e[0]=10;e[7]=0x10;e[8]=0x50;e[9]=0x82;queue(e,0);}
+    if(!mute)queue(m,r[5]>>4);
+  }
+  void cycle(){
+    if(working && --left<=0){execute(*working);working.reset();}
+    if(!working && request){
+      working=request;request.reset();
+      left=(*working)[9]==0x10 && (*working)[10]==0x10?saveCycles:latency;
+    }
+    if(!full && !replies.empty()){full=replies.front();replies.pop_front();}
+  }
+};
+// A success tells what the drive holds, whatever it was late with, and no loss ends its mailbox.
+void drives(){
+  using Kind=MailboxRequest::Kind;using Loss=Drive::Loss;
+  constexpr auto kCycle=std::chrono::milliseconds(2);
+  constexpr uint16_t kP=0x34c6;
+  for(auto counter : {Drive::Counter::Copied, Drive::Counter::Own})
+  for(bool emergencies : {false, true})
+  for(int latency : {0, 3, 45, 200, 360, 800})  // 340 cycles are the 700 ms, about
+  for(int percent : {0, 2, 10, 40}){
+    Drive wire;wire.counter=counter;wire.emergencies=emergencies;wire.latency=latency;
+    AsyncMailbox box(wire);box.enable(1);
+    std::mt19937 rng(latency*100+percent);
+    const auto chance=[&](int of100){return int(rng()%100)<of100;};
+    auto now=AsyncMailbox::Clock::now()-std::chrono::hours(9); // no request is stale to it
+    int answered=0;
+    const auto run=[&](MailboxRequest::Ptr r){
+      for(int i=0;i<2000 && r->status==MailboxStatus::Pending;++i){
+        wire.loss=chance(percent)?Loss(1+rng()%3):Loss::None;
+        now+=kCycle;box.tick(now);wire.cycle();
+      }
+      assert(r->status!=MailboxStatus::Pending);
+      answered+=r->status==MailboxStatus::Success;
+      return r->status.load();
+    };
+    constexpr int kRequests=600;
+    for(int i=0;i<kRequests;++i){
+      const uint32_t value=1+rng()%5;const uint8_t sub=1+rng()%2;
+      const int before=wire.executed;
+      const bool write=chance(60);
+      auto r=box.submit(write?Kind::Write:Kind::Read,1,kP,sub,4,value);
+      if(latency<=3)assert(r->status==MailboxStatus::Pending); // its mailbox has not ended
+      if(run(r)!=MailboxStatus::Success)continue;
+      const uint32_t held=wire.objects[std::pair(kP,sub)];
+      if(write)assert(wire.executed>before && held==value);
+      else assert(r->value==held);
+    }
+    if(percent==0)assert(latency<=200?answered>=kRequests-1:answered==0); // the first may end NotSent
+    if(latency<=3 && percent==10)assert(answered>kRequests/4);
+  }
+}
+// The drive answers a save once it is done, and nothing before.
+void saving(){
+  using Kind=MailboxRequest::Kind;
+  constexpr auto kCycle=std::chrono::milliseconds(2);
+  for(int cycles : {500, 1000, 1000000}){ // 1 s, 2 s, for ever
+    Drive wire;AsyncMailbox box(wire);box.enable(1);wire.saveCycles=cycles;
+    auto now=AsyncMailbox::Clock::now()-std::chrono::hours(9);const auto start=now;
+    const auto run=[&](MailboxRequest::Ptr r){
+      for(int i=0;i<2000 && r->status==MailboxStatus::Pending;++i){now+=kCycle;box.tick(now);wire.cycle();}
+      return r->status.load();
+    };
+    assert(run(box.submit(Kind::Write,1,0x1010,1,4,0x65766173))==MailboxStatus::Busy);
+    MailboxStatus status;
+    // NotSent: the save was over, with too little time left for the write itself.
+    do status=run(box.submit(Kind::Write,1,0x34c6,1,4,0));
+    while((status==MailboxStatus::Busy || status==MailboxStatus::NotSent) && now-start<std::chrono::seconds(5));
+    if(cycles<1000000){
+      assert(status==MailboxStatus::Success && now-start>=cycles*kCycle);
+      wire.mute=true; // the save is over: this silence is the drive's own
+      assert(run(box.submit(Kind::Write,1,0x34c6,1,4,0))==MailboxStatus::Timeout && now-start<AsyncMailbox::kLongestSave);
+      continue;
+    }
+    assert(status==MailboxStatus::Timeout && now-start>=AsyncMailbox::kLongestSave);
+  }
+}
+// A write from before OP that the drive still works on, and a reply of the other kind.
+void leftovers(){
+  using Kind=MailboxRequest::Kind;
+  const auto message=[](uint8_t service,uint8_t command,uint8_t value){
+    return Drive::Message{10,0,0,0,0,3,0,service,command,0xc6,0x34,1,value,0,0,0};
+  };
+  Drive wire;AsyncMailbox box(wire);
+  auto now=AsyncMailbox::Clock::now()-std::chrono::hours(9);
+  const auto cycle=[&]{now+=std::chrono::milliseconds(2);box.tick(now);wire.cycle();};
+  wire.working=message(0x20,0x23,5);wire.left=8;wire.latency=5;
+  box.enable(1);
+  auto write=box.submit(Kind::Write,1,0x34c6,1,4,6);
+  while(write->status==MailboxStatus::Pending)cycle();
+  assert(write->status==MailboxStatus::Success && wire.objects[std::pair(0x34c6,1)]==6);
+  auto read=box.submit(Kind::Read,1,0x34c6,1,4);
+  while(!wire.working)cycle();
+  wire.replies.push_back(message(0x30,0x60,0));
+  while(read->status==MailboxStatus::Pending)cycle();
+  assert(read->status==MailboxStatus::Success && read->value==6);
 }
 
 #endif
