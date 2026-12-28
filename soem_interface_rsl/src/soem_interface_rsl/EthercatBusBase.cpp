@@ -180,6 +180,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       sweepCountersRead_.assign(slaves_.size(), false);
       alDue_.assign(slaves_.size(), false);
       suspects_.assign(slaves_.size(), false);
+      withoutData_.assign(slaves_.size(), false);
       recordedCounters_.assign(slaves_.size(), {});
       nSlaves_ = slaves_.size();
       initlialized_ = true;
@@ -276,6 +277,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       std::lock_guard<std::mutex> guard(contextMutex_);
       wkc_ = transport_->receiveProcessData(std::chrono::microseconds(EC_TIMEOUTRET));
       sourceTime = transport_->processDataSourceTime();
+      cyclesWithoutFrame_ = wkc_ < 0 ? cyclesWithoutFrame_ + 1 : 0;
     }
     sentProcessData_ = false;
     serviceMailbox();
@@ -292,33 +294,30 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       }
       previousWkc_ = wkc_;
       reportWorkingCounter(expectedWorkingCounter);
+      // One slave lost in the frame in which another returns leaves the sum as it was: a slave
+      // that newly left no data has every slave read again, also if a sweep runs already.
+      if (noteSlavesWithoutData()) requestSweep();
       // The working counter is one sum over the frame. When it equals exactly
       // what the slaves the AL sweep sees exchanging contribute, their data is
       // valid and only the others are withheld: one rebooted or unpowered slave
       // does not stale the whole bus. Any other shortfall withholds everyone.
       if (wkc_ != exchangingWorkingCounter()) return;
-      // One slave lost in the frame in which another returns leaves the sum as it was: a slave
-      // that left no data is withheld, and the sweep looks again.
-      bool contradicted = false;
       for (size_t i = 0; i < slaves_.size(); ++i) {
         const auto address = static_cast<uint16_t>(slaves_[i]->getAddress());
         if (!exchanging(address)) continue;
-        if (!slaves_[i]->answered()) {
-          contradicted = suspects_[i] = true;
+        if (withoutData_[i]) {
+          suspects_[i] = true;
           continue;
         }
         slaves_[i]->updateRead();
         std::lock_guard<std::mutex> guard(sourceTimeMutex_);
         processDataSourceTimes_[address] = sourceTime;
       }
-      // A sweep that runs already may have read it before it was lost.
-      if (contradicted && (!contradicted_ || !diagnosticSweep_)) requestSweep();
-      contradicted_ = contradicted;
       return;
     }
     // Reset working counter too low counter.
     workingCounterTooLowCounter_ = 0;
-    contradicted_ = false;
+    std::fill(withoutData_.begin(), withoutData_.end(), false);
     // A slave recorded silent is back.
     if (wkc_ != previousWkc_ && std::any_of(slaves_.begin(), slaves_.end(), [this](const auto& slave) {
           return observedAL_[static_cast<uint16_t>(slave->getAddress())].load() == EC_STATE_NONE;
@@ -472,9 +471,10 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       if (status == MailboxStatus::Pending) return;
       const uint16_t address = diagnosticRequest_->slave;
       if (diagnosticRequest_->index == ECT_REG_ALSTAT) {
-        // A reply that did not come back says nothing about the slave: its last record stands and
-        // it stays due. Without process data back either, the link is down for every slave.
-        const bool replyLost = status == MailboxStatus::Timeout && wkc_ >= 0;
+        // A read that was not sent, or whose reply did not come back, says nothing about the
+        // slave: its last record stands and it stays due. On a dead link it is silence.
+        const bool unanswered = status == MailboxStatus::Timeout || status == MailboxStatus::NotSent;
+        const bool replyLost = unanswered && cyclesWithoutFrame_ < EthercatBusBase::kLinkDownCycles;
         if (status == MailboxStatus::Success) {
           const auto& data = diagnosticRequest_->registers;
           const AlStatus observed{static_cast<uint16_t>(data[0] | (uint16_t(data[1]) << 8)),
@@ -485,7 +485,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
           // No answer is an observation: the slave is off the bus. A cancelled or unavailable
           // read says nothing.
           transport_->recordAlStatus(address, {EC_STATE_NONE, transport_->alStatus(address).code});
-          const bool silent = status == MailboxStatus::Timeout || status == MailboxStatus::TransportError;
+          const bool silent = unanswered || status == MailboxStatus::TransportError;
           observe(address, silent ? uint32_t(EC_STATE_NONE) : kUnobservedAL);
         }
         if (observedAL_[address].load() == EC_STATE_NONE) suspects_[diagnosticSlave_] = true;
@@ -539,6 +539,19 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   void requestSweep() {
     if (diagnosticSweep_) dueEverySlave();
     else startSweep();
+  }
+
+  // Whether a slave taken as exchanging left no data that did in the last frame. A frame that
+  // did not come back says nothing about any slave.
+  bool noteSlavesWithoutData() {
+    if (wkc_ <= 0) return false;
+    bool any = false;
+    for (size_t i = 0; i < slaves_.size(); ++i) {
+      const bool empty = exchanging(static_cast<uint16_t>(slaves_[i]->getAddress())) && !slaves_[i]->answered();
+      any = any || (empty && !withoutData_[i]);
+      withoutData_[i] = empty;
+    }
+    return any;
   }
 
   void serviceSweep() {
@@ -1081,6 +1094,8 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       for (auto& status : observedAL_) status.store(kUnobservedAL);
       exchangedSinceAl_.fill(false);
       previousWkc_.reset();
+      cyclesWithoutFrame_ = 0;
+      std::fill(withoutData_.begin(), withoutData_.end(), false);
       std::fill(suspects_.begin(), suspects_.end(), false);
       roundCursor_ = suspectCursor_ = 0;
       diagnosticSweep_ = sweepDue_ = false;
@@ -1309,12 +1324,13 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   // Per slave address: took part in a full exchange since its last AL answer.
   std::array<bool, EC_MAXSLAVE> exchangedSinceAl_{};
   std::optional<int> previousWkc_;
-  bool contradicted_{false}; // a slave taken as exchanging left no data in the last such frame
+  int cyclesWithoutFrame_{0}; // in a row
   bool sweepDue_{false}; // the last sweep ended with slaves due
   static constexpr size_t kMaxSweepRounds = 4;
   size_t alReads_{0}, alReadsLeft_{0};
   // Per slave index: to be read since the counter's last change; seen silent since OP.
   std::vector<bool> alDue_, suspects_;
+  std::vector<bool> withoutData_; // taken as exchanging, but left no data in the last frame
   bool readBeforeChange_{false}; // the AL read in flight
   uint32_t turn_{1};             // xorshift state, never 0
   size_t diagnosticSlave_{0}, counterSlave_{0}, roundCursor_{0}, suspectCursor_{0};
