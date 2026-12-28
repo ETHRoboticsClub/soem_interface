@@ -70,11 +70,16 @@ one, so an expedited SDO takes about five updates plus the slave's reply time. G
 clients also require matching readback before declaring a pair applied.
 
 Synchronous SDO calls are for startup/configuration outside OP and return failure
-in OP. Leaving OP cancels pending requests. An uncertain transaction after sending
-a mailbox request quarantines that slave's mailbox until the bus is recreated and initialized;
-other slaves and PDO exchange continue. A SAFE_OP/OP toggle does not clear quarantine. Callers must retain an unknown/failed
+in OP. Leaving OP cancels pending requests. A lost status read
+is sent again. A lost mailbox write or read ends the request with `TransportError`, and the caller
+decides whether to ask again: the next request empties the read mailbox first and has its own
+mailbox counter, so a late reply to the old one is dropped. A slave that takes two requests in a
+row and answers neither within their 700 ms, while it answers the status reads, gets no further
+SDO until the bus is recreated and initialized; other slaves and PDO exchange continue, and a
+SAFE_OP/OP toggle does not change that. Callers must retain an unknown/failed
 result, never treat cancellation or timeout as proof that a write did not happen.
-The 700 ms lifetime is SOEM's existing mailbox timeout, not a cyclic wait. The
+The 700 ms lifetime is SOEM's existing mailbox timeout, not a cyclic wait. It counts from the
+request's first datagram; one that waited as long for its turn ends as `NotSent`. The
 backlog is bounded at 64 requests and reports `Unavailable` when full.
 
 Working-counter edges coalesce into asynchronous AL-state sweeps. Periodic

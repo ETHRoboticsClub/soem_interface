@@ -22,7 +22,7 @@ inline const char* mailboxStatusName(MailboxStatus status) {
     case MailboxStatus::TransportError: return "datagram failed";
     case MailboxStatus::NotSent: return "datagram not sent";
     case MailboxStatus::Invalid: return "invalid request or response";
-    case MailboxStatus::Unavailable: return "mailbox unavailable (inactive, full, or quarantined)";
+    case MailboxStatus::Unavailable: return "mailbox unavailable (inactive, full, or its slave stopped answering)";
     case MailboxStatus::Cancelled: return "bus left OP before completion";
   }
   return "unknown mailbox status";
@@ -71,14 +71,25 @@ class MailboxTransport {
 class AsyncMailbox {
  public:
   using Clock = std::chrono::steady_clock;
-  // SOEM EC_TIMEOUTRXM: transaction lifetime, never a per-cycle blocking wait.
+  // SOEM EC_TIMEOUTRXM: transaction lifetime from its first datagram, never a per-cycle
+  // blocking wait. A request that waited as long for its turn is not sent any more.
   static constexpr auto kTimeout = std::chrono::microseconds(700000);
+  static constexpr auto kLongestPending = 2 * kTimeout;
   // Cycles a register read or a slave count waits for its reply; lost, it is sent again.
   // A reply is there one cycle after its datagram, so four more leave room for a late one,
   // and two lost in a row still fit into the 100 ms a drive's feedback stays valid: a round
-  // over 25 slaves is 28 of its 50 cycles at 2 ms. Everything else changes the slave, and
+  // over 25 slaves is 28 of its 50 cycles at 2 ms. A register write changes the slave, and
   // keeps kTimeout.
   static constexpr int kReplyCycles = 5;
+  // Cycles without any reply until an SDO's datagram counts as lost: 100 ms at 2 ms, as long as a
+  // drive's feedback stays valid. Its status reads are sent again every kReplyCycles in between; a
+  // mailbox write or read is not, its repetition is up to the caller.
+  static constexpr int kLostCycles = 50;
+  // Replies in a row that the slave had no part in (working counter 0) until it counts as gone.
+  static constexpr int kGoneReplies = 3;
+  // Requests in a row that a slave took and left unanswered for kTimeout, while it answered
+  // the status reads, until its mailbox is not used any more. A lost datagram is not one.
+  static constexpr int kUnansweredUntilDead = 2;
   static constexpr size_t kQueueCapacity = 64;
   static constexpr size_t kMaxMailbox = 1486; // SOEM EC_MAXMBX
   explicit AsyncMailbox(MailboxTransport& transport) : transport_(transport) {}
@@ -86,8 +97,8 @@ class AsyncMailbox {
   void enable(size_t slaves) {
     std::lock_guard<std::mutex> lock(mutex_);
     cancelLocked();
-    // SAFE_OP/OP transitions do not reset a slave mailbox or resolve late replies.
-    poisoned_.resize(slaves + 1, false);
+    // SAFE_OP/OP transitions do not reset a slave mailbox.
+    unanswered_.resize(slaves + 1, 0);
     enabled_ = true;
   }
   void disable() {
@@ -100,7 +111,7 @@ class AsyncMailbox {
     auto request = std::make_shared<MailboxRequest>(kind, slave, index, sub, size, value);
     std::lock_guard<std::mutex> lock(mutex_);
     const bool count = kind == MailboxRequest::Kind::Count;
-    if (!enabled_ || (slave == 0) != count || slave >= poisoned_.size() || (isCoe(kind) && poisoned_[slave]) || queue_.size() >= kQueueCapacity) {
+    if (!enabled_ || (slave == 0) != count || slave >= unanswered_.size() || (isCoe(kind) && dead(slave)) || queue_.size() >= kQueueCapacity) {
       request->status = MailboxStatus::Unavailable;
     } else if (size == 0 || size > (isCoe(kind) || kind == MailboxRequest::Kind::RegisterWrite ? 4 : 32)) {
       request->status = MailboxStatus::Invalid;
@@ -115,11 +126,15 @@ class AsyncMailbox {
     std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
     if (!lock || !enabled_) return;
     if (inFlight_) {
-      if (now - started_ >= kTimeout) { finish(MailboxStatus::Timeout, sentMailbox_); return; }
+      if (now - started_ >= kTimeout) { expire(); return; }
       const int result = transport_.poll(buffer_.data());
       if (result < 0) {
-        if (++polls_ < kReplyCycles || !repeatable(active_->kind) || !transport_.abandon()) return;
-        finish(MailboxStatus::Timeout);
+        ++polls_;
+        ++silentCycles_;
+        if (active_->kind == MailboxRequest::Kind::RegisterWrite ||
+            (polls_ < replyCycles() && silentCycles_ < kLostCycles) || !transport_.abandon()) return;
+        inFlight_ = false;
+        if (isCoe(active_->kind)) lost(silentCycles_ >= kLostCycles); else finish(MailboxStatus::Timeout);
         startNext(now);
         return;
       }
@@ -128,14 +143,16 @@ class AsyncMailbox {
         active_->value = static_cast<uint32_t>(result);
         finish(MailboxStatus::Success);
       } else if (result != 1) {
-        finish(MailboxStatus::TransportError, sentMailbox_);
+        silentCycles_ = 0;
+        lost(++lostInARow_ >= kGoneReplies);
       } else {
+        lostInARow_ = silentCycles_ = 0;
         switch (phase_) {
           case Phase::DrainStatus: phase_ = (buffer_[0] & 8) ? Phase::Drain : Phase::SendStatus; break;
           case Phase::Drain: phase_ = Phase::DrainStatus; break;
           case Phase::SendStatus: if (!(buffer_[0] & 8)) phase_ = Phase::Send; break;
           case Phase::Send: phase_ = Phase::ReceiveStatus; break;
-          case Phase::ReceiveStatus: if (buffer_[0] & 8) phase_ = Phase::Receive; break;
+          case Phase::ReceiveStatus: if (buffer_[0] & 8) phase_ = Phase::Receive; else sawNoReply_ = true; break;
           case Phase::Receive: consume(); break;
           case Phase::Register:
             if (active_->kind == MailboxRequest::Kind::Register)
@@ -161,9 +178,11 @@ class AsyncMailbox {
     if (!active_) {
       if (queue_.empty()) return;
       active_ = queue_.front().request;
-      started_ = queue_.front().queued;
+      const bool stale = now - queue_.front().queued >= kTimeout;
+      started_ = now;
       queue_.pop_front();
-      if (isCoe(active_->kind) && poisoned_[active_->slave]) { finish(MailboxStatus::Unavailable); return; }
+      if (stale) { finish(MailboxStatus::NotSent); return; }
+      if (isCoe(active_->kind) && dead(active_->slave)) { finish(MailboxStatus::Unavailable); return; }
       if (active_->kind == MailboxRequest::Kind::Count) {
         phase_ = Phase::Count;
       } else {
@@ -177,7 +196,7 @@ class AsyncMailbox {
         finish(MailboxStatus::Invalid); return;
       }
     }
-    if (now - started_ >= kTimeout) { finish(MailboxStatus::Timeout, sentMailbox_); return; }
+    if (now - started_ >= kTimeout) { expire(); return; }
     if (phase_ == Phase::Count) {
       inFlight_ = transport_.startCount(active_->index);
       polls_ = 0;
@@ -211,15 +230,30 @@ class AsyncMailbox {
     polls_ = 0;
     if (inFlight_ && phase_ == Phase::Send) sentMailbox_ = true;
     // An SDO whose request went out is not unsent: its outcome is unknown.
-    if (!inFlight_) finish(sentMailbox_ ? MailboxStatus::TransportError : MailboxStatus::NotSent, sentMailbox_);
+    if (!inFlight_) finish(sentMailbox_ ? MailboxStatus::TransportError : MailboxStatus::NotSent);
   }
 
   enum class Phase { DrainStatus, Drain, SendStatus, Send, ReceiveStatus, Receive, Register, Count };
   static bool isCoe(MailboxRequest::Kind kind) {
     return kind == MailboxRequest::Kind::Read || kind == MailboxRequest::Kind::Write;
   }
-  static bool repeatable(MailboxRequest::Kind kind) {
-    return kind == MailboxRequest::Kind::Register || kind == MailboxRequest::Kind::Count;
+  bool dead(uint16_t slave) const { return unanswered_[slave] >= kUnansweredUntilDead; }
+  int replyCycles() const {
+    return phase_ == Phase::Send || phase_ == Phase::Drain || phase_ == Phase::Receive ? kLostCycles : kReplyCycles;
+  }
+  // The datagram or its reply did not arrive. A status read changes nothing and goes out again,
+  // and a drained message is of no interest. After a lost Send the slave may or may not hold the
+  // request, and a lost Receive has emptied its mailbox: the caller decides about another
+  // request, whose own drain and counter keep a reply to this one apart.
+  void lost(bool forGood) {
+    const bool repeat = isCoe(active_->kind) && phase_ != Phase::Send && phase_ != Phase::Receive;
+    if (!repeat || forGood) { finish(MailboxStatus::TransportError); return; }
+    if (phase_ == Phase::Drain) phase_ = Phase::DrainStatus;
+  }
+  void expire() {
+    // The slave kept us waiting only if its last status reads arrived and showed no reply.
+    if (sentMailbox_ && sawNoReply_ && lostInARow_ == 0 && silentCycles_ < kReplyCycles) ++unanswered_[active_->slave];
+    finish(MailboxStatus::Timeout);
   }
   struct Queued { MailboxRequest::Ptr request; Clock::time_point queued; };
   void put16(size_t at, uint16_t value) { buffer_[at] = value; buffer_[at+1] = value >> 8; }
@@ -233,13 +267,13 @@ class AsyncMailbox {
       phase_ = Phase::ReceiveStatus; return;
     }
     if (get16(0) < 10 || get16(0) + 6 > endpoint_.readSize) {
-      finish(MailboxStatus::Invalid, sentMailbox_); return;
+      finish(MailboxStatus::Invalid); return;
     }
     if (buffer_[8] == 0x80) {
       active_->abortCode = get32(12); finish(MailboxStatus::Abort); return;
     }
     if (active_->kind == MailboxRequest::Kind::Write) {
-      if (buffer_[8] != 0x60) { finish(MailboxStatus::Invalid, true); return; }
+      if (buffer_[8] != 0x60) { finish(MailboxStatus::Invalid); return; }
     } else {
       const uint8_t command = buffer_[8];
       if ((command & 0xf3) != 0x43 || 4 - ((command >> 2) & 3) != active_->size) {
@@ -250,22 +284,25 @@ class AsyncMailbox {
     }
     finish(MailboxStatus::Success);
   }
-  void finish(MailboxStatus status, bool poison = false) {
+  void finish(MailboxStatus status) {
     transport_.cancel();
-    if (poison && active_->slave != 0) poisoned_[active_->slave] = true;
+    if (isCoe(active_->kind) && (status == MailboxStatus::Success || status == MailboxStatus::Abort))
+      unanswered_[active_->slave] = 0;
     active_->status.store(status, std::memory_order_release);
-    active_.reset(); inFlight_ = false; sentMailbox_ = false;
+    active_.reset(); inFlight_ = false; sentMailbox_ = false; sawNoReply_ = false; lostInARow_ = silentCycles_ = 0;
   }
   void cancelLocked() {
-    if (active_) finish(MailboxStatus::Cancelled, sentMailbox_);
+    if (active_) finish(MailboxStatus::Cancelled);
     for (auto& queued : queue_) queued.request->status.store(MailboxStatus::Cancelled, std::memory_order_release);
     queue_.clear();
   }
   MailboxTransport& transport_;
   std::mutex mutex_;
   std::deque<Queued> queue_;
-  std::vector<bool> poisoned_;
+  std::vector<int> unanswered_; // requests in a row, by slave
   bool enabled_{false}, inFlight_{false}, sentMailbox_{false};
+  bool sawNoReply_{false}; // a status read after the request found the mailbox empty
+  int lostInARow_{0}, silentCycles_{0}; // since a datagram last reached the slave
   MailboxRequest::Ptr active_;
   Clock::time_point started_;
   Phase phase_{Phase::DrainStatus};
