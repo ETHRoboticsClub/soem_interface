@@ -276,6 +276,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       std::lock_guard<std::mutex> guard(contextMutex_);
       wkc_ = transport_->receiveProcessData(std::chrono::microseconds(EC_TIMEOUTRET));
       sourceTime = transport_->processDataSourceTime();
+      cyclesWithoutFrame_ = wkc_ < 0 ? cyclesWithoutFrame_ + 1 : 0;
     }
     sentProcessData_ = false;
     serviceMailbox();
@@ -459,9 +460,10 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       if (status == MailboxStatus::Pending) return;
       const uint16_t address = diagnosticRequest_->slave;
       if (diagnosticRequest_->index == ECT_REG_ALSTAT) {
-        // A reply that did not come back says nothing about the slave: its last record stands and
-        // it stays due. Without process data back either, the link is down for every slave.
-        const bool replyLost = status == MailboxStatus::Timeout && wkc_ >= 0;
+        // A read that was not sent, or whose reply did not come back, says nothing about the
+        // slave: its last record stands and it stays due. On a dead link it is silence.
+        const bool unanswered = status == MailboxStatus::Timeout || status == MailboxStatus::NotSent;
+        const bool replyLost = unanswered && cyclesWithoutFrame_ < EthercatBusBase::kLinkDownCycles;
         if (status == MailboxStatus::Success) {
           const auto& data = diagnosticRequest_->registers;
           const AlStatus observed{static_cast<uint16_t>(data[0] | (uint16_t(data[1]) << 8)),
@@ -472,7 +474,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
           // No answer is an observation: the slave is off the bus. A cancelled or unavailable
           // read says nothing.
           transport_->recordAlStatus(address, {EC_STATE_NONE, transport_->alStatus(address).code});
-          const bool silent = status == MailboxStatus::Timeout || status == MailboxStatus::TransportError;
+          const bool silent = unanswered || status == MailboxStatus::TransportError;
           observe(address, silent ? uint32_t(EC_STATE_NONE) : kUnobservedAL);
         }
         if (observedAL_[address].load() == EC_STATE_NONE) suspects_[diagnosticSlave_] = true;
@@ -1062,6 +1064,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       for (auto& status : observedAL_) status.store(kUnobservedAL);
       exchangedSinceAl_.fill(false);
       previousWkc_.reset();
+      cyclesWithoutFrame_ = 0;
       std::fill(suspects_.begin(), suspects_.end(), false);
       roundCursor_ = suspectCursor_ = 0;
       diagnosticSweep_ = sweepDue_ = false;
@@ -1290,6 +1293,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   // Per slave address: took part in a full exchange since its last AL answer.
   std::array<bool, EC_MAXSLAVE> exchangedSinceAl_{};
   std::optional<int> previousWkc_;
+  int cyclesWithoutFrame_{0}; // in a row
   bool sweepDue_{false}; // the last sweep ended with slaves due
   static constexpr size_t kMaxSweepRounds = 4;
   size_t alReads_{0}, alReadsLeft_{0};

@@ -2,6 +2,7 @@
 #include <soem_interface_rsl/BusTransport.hpp>
 
 #include "ProcessDataGuard.hpp"
+#include "SoemMailboxTransport.hpp"
 
 #include <message_logger/message_logger.hpp>
 #include <soem_rsl/ethercat.h>
@@ -15,64 +16,6 @@
 namespace soem_interface_rsl {
 namespace {
 
-// Accessed only by the bus owner while its context lock is held.
-class SoemMailboxTransport final : public MailboxTransport {
-public:
-  explicit SoemMailboxTransport(ecx_contextt& context) : context_(context) {}
-  MailboxEndpoint endpoint(uint16_t slave) const override {
-    const auto& s = context_.slavelist[slave];
-    return {s.mbx_wo, s.mbx_l, s.mbx_ro, s.mbx_rl};
-  }
-  uint8_t nextCounter(uint16_t slave) override {
-    auto& count = context_.slavelist[slave].mbx_cnt;
-    count = ec_nextmbxcnt(count);
-    return count;
-  }
-  bool start(uint16_t slave, uint16_t reg, bool write, const uint8_t* data,
-             uint16_t size) override {
-    index_ = ecx_getindex(context_.port);
-    size_ = size;
-    ecx_setupdatagram(context_.port, &context_.port->txbuf[index_],
-                      write ? EC_CMD_FPWR : EC_CMD_FPRD, index_,
-                      context_.slavelist[slave].configadr, reg, size, const_cast<uint8_t*>(data));
-    if (ecx_outframe(context_.port, index_, 0) <= 0) {
-      cancel();
-      return false;
-    }
-    return true;
-  }
-  bool startCount(uint16_t reg) override {
-    index_ = ecx_getindex(context_.port);
-    size_ = 0;
-    uint16_t scratch = 0;
-    ecx_setupdatagram(context_.port, &context_.port->txbuf[index_], EC_CMD_BRD, index_, 0, reg,
-                      sizeof(scratch), &scratch);
-    if (ecx_outframe(context_.port, index_, 0) <= 0) {
-      cancel();
-      return false;
-    }
-    return true;
-  }
-  int poll(uint8_t* data) override {
-    const int wkc = ecx_inframe(context_.port, index_, 0);
-    if (wkc < 0)
-      return -1;
-    if (wkc == 1 && size_ > 0)
-      std::memcpy(data, &context_.port->rxbuf[index_][EC_HEADERSIZE], size_);
-    cancel();
-    return wkc;
-  }
-  void cancel() override {
-    if (index_ >= 0)
-      ecx_setbufstat(context_.port, index_, EC_BUF_EMPTY);
-    index_ = -1;
-  }
-
-private:
-  ecx_contextt& context_;
-  int index_{-1};
-  uint16_t size_{0};
-};
 static_assert(AsyncMailbox::kMaxMailbox == EC_MAXMBX);
 
 class SoemTransport final : public BusTransport {
@@ -96,6 +39,7 @@ public:
   const std::string& name() const override { return name_; }
   bool available() const override { return soemInterfaceExists(name_); }
   bool open() override {
+    mailbox_.reset(); // ecx_init frees every frame index
     open_ = ecx_init(&context_, name_.c_str()) > 0;
     return open_;
   }

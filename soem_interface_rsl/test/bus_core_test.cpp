@@ -8,11 +8,13 @@
 
 #include <algorithm>
 #include <deque>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace soem_interface_rsl;
@@ -47,6 +49,9 @@ struct ScriptedMailbox final : MailboxTransport {
   int answering{0};          // slaves answering a broadcast
   bool coe{false};           // answers expedited SDO reads
   bool sdoReply{false};      // SM1 holds a reply
+  std::function<bool(uint16_t slave, uint16_t reg)> refuse; // the send fails, nothing goes out
+  bool loseNext{false}; // the next datagram's reply never comes
+  bool lost{false};     // the one in flight's never does
   std::array<uint8_t, 3> sdoObject{};
   MailboxEndpoint endpoint(uint16_t) const override { return {0x1000, 128, 0x1100, 128}; }
   uint8_t nextCounter(uint16_t) override {
@@ -54,7 +59,10 @@ struct ScriptedMailbox final : MailboxTransport {
     return count;
   }
   bool start(uint16_t s, uint16_t r, bool write, const uint8_t* data, uint16_t n) override {
+    if (refuse && refuse(s, r))
+      return false;
     flight = true;
+    lost = std::exchange(loseNext, false);
     slave = s;
     reg = r;
     size = n;
@@ -83,12 +91,13 @@ struct ScriptedMailbox final : MailboxTransport {
   }
   bool startCount(uint16_t r) override {
     flight = counting = true;
+    lost = std::exchange(loseNext, false);
     reg = r;
     log.add("mbx:count");
     return true;
   }
   int poll(uint8_t* data) override {
-    if (frozen)
+    if (frozen || lost)
       return -1;
     flight = false;
     if (counting) {
@@ -122,7 +131,7 @@ struct ScriptedMailbox final : MailboxTransport {
                 size, data);
     return 1;
   }
-  void cancel() override { flight = counting = false; }
+  void cancel() override { flight = counting = lost = false; }
 };
 
 struct ScriptedTransport final : BusTransport {
@@ -1021,6 +1030,126 @@ TEST(BusCore, ALostAlReplyDoesNotMakeAHealthySlaveSilent) {
     ASSERT_TRUE(noneSilent());
   }
   EXPECT_EQ(s.bus->getSlaveALStatus(kLost).state, kNone);
+}
+
+TEST(BusCore, AnAlReadThatWasNeverSentSaysNothingAboutTheSlave) {
+  constexpr uint16_t kLost = 20, kRefused = 7;
+  for (int into = 0; into <= Segment::kRound; ++into) {
+    SCOPED_TRACE(into);
+    Segment s;
+    s.run();
+    s.put(kLost, kNone);
+    int refusals = 0;
+    s.transport->mailbox_.refuse = [&](uint16_t slave, uint16_t reg) {
+      return slave == kRefused && reg == 0x0130 && refusals++ == 0;
+    };
+    for (int i = 0; i < into; ++i)
+      s.cycle();
+    EXPECT_LE(into + s.cyclesWithheld({kLost}), Segment::kRound + 1);
+    for (int i = 0; i <= Segment::kRound; ++i) { // the rest of the round
+      s.cycle();
+      EXPECT_TRUE(s.everyoneElseDelivered({kLost}));
+    }
+    EXPECT_EQ(s.bus->getSlaveALStatus(kRefused).state, kOp);
+    EXPECT_GE(refusals, 2) << "read again";
+  }
+}
+
+TEST(BusCore, OneLostReplyAfterADropoutStaysInsideTheLossTimeout) {
+  constexpr uint16_t kLost = 20;
+  for (const int replies : {1, 2}) {
+    int longest = 0;
+    for (int into = 0; into < Segment::kRound; ++into) {
+      SCOPED_TRACE(std::to_string(replies) + " lost, cycle " + std::to_string(into));
+      Segment s;
+      s.run();
+      s.put(kLost, kNone);
+      for (int i = 0; i < into; ++i)
+        s.cycle();
+      int withheld = into;
+      for (int i = 0; i < replies && !s.everyoneElseDelivered({kLost}); ++i) {
+        s.transport->mailbox_.loseNext = true;
+        while (s.transport->mailbox_.loseNext && !s.everyoneElseDelivered({kLost})) {
+          s.cycle();
+          ++withheld;
+        }
+      }
+      withheld += s.cyclesWithheld({kLost});
+      longest = std::max(longest, withheld);
+      EXPECT_LT(withheld, Segment::kLossCycles);
+      for (uint16_t slave = 1; slave <= Segment::kSlaves; ++slave)
+        if (slave != kLost) {
+          EXPECT_NE(s.bus->getSlaveALStatus(slave).state, kNone) << slave;
+        }
+    }
+    RecordProperty("withheld_" + std::to_string(replies) + "_lost", longest);
+  }
+}
+
+TEST(BusCore, ALostSlaveCountDelaysAnAlReadByTheReplyWaitOnly) {
+  constexpr uint16_t kLost = 20;
+  Segment s;
+  s.run();
+  s.transport->mailbox_.loseNext = true;
+  const auto counted = [&] {
+    return std::count(s.log.events.begin(), s.log.events.end(), "mbx:count") > 0;
+  };
+  const auto deadline = std::chrono::steady_clock::now() + kCountWait;
+  while (!counted() && std::chrono::steady_clock::now() < deadline) {
+    s.cycle();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(counted());
+  s.put(kLost, kNone);
+  EXPECT_LT(s.cyclesWithheld({kLost}), Segment::kLossCycles);
+}
+
+// Process frames get lost too: the cycle in which a read is given up may be without one.
+TEST(BusCore, LostProcessFramesDoNotTurnALostReplyIntoSilence) {
+  constexpr uint16_t kLost = 20;
+  Segment s;
+  s.run();
+  s.put(kLost, kNone);
+  for (int i = 0; i < 5; ++i)
+    s.cycle();
+  s.transport->mailbox_.frozen = true;
+  const auto until =
+      std::chrono::steady_clock::now() + AsyncMailbox::kTimeout + std::chrono::milliseconds(100);
+  for (int i = 1; std::chrono::steady_clock::now() < until; ++i) {
+    s.cycle(i % 40 == 0 ? std::nullopt : std::optional<int>(-1));
+    for (uint16_t slave = 1; slave <= Segment::kSlaves; ++slave)
+      ASSERT_FALSE(slave != kLost && s.bus->getSlaveALStatus(slave).observed &&
+                   s.bus->getSlaveALStatus(slave).state == kNone)
+          << "slave " << slave << ", cycle " << i;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+// The cable cut at the master: the frames get lost on the way, or cannot be sent at all.
+TEST(BusCore, ADeadLinkMakesEverySlaveSilent) {
+  for (const bool sendable : {true, false}) {
+    SCOPED_TRACE(sendable);
+    Segment s;
+    s.run();
+    if (sendable)
+      s.transport->mailbox_.frozen = true;
+    else
+      s.transport->mailbox_.refuse = [](uint16_t, uint16_t) { return true; };
+    const auto silent = [&] {
+      int count = 0;
+      for (uint16_t slave = 1; slave <= Segment::kSlaves; ++slave)
+        count += s.bus->getSlaveALStatus(slave).observed &&
+                 s.bus->getSlaveALStatus(slave).state == kNone;
+      return count;
+    };
+    int cycles = 0;
+    while (silent() < Segment::kSlaves && cycles < 1000) {
+      s.cycle(-1);
+      ++cycles;
+    }
+    EXPECT_LT(cycles, 1000);
+    RecordProperty(sendable ? "cycles_sendable" : "cycles_unsendable", cycles);
+  }
 }
 
 // A connector that works loose makes and breaks contact for long, at any rhythm: no rhythm may

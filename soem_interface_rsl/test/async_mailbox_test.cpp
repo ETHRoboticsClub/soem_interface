@@ -6,6 +6,9 @@ using namespace soem_interface_rsl;
 struct Wire : MailboxTransport {
   bool flight=false, frozen=false, pending=false, unrelated=false, badSize=false, abort=false, badWkc=false, counting=false;
   int answering=0;
+  int refuseAt=-1;       // the send with this number fails
+  bool holdsReplies=true; // a datagram can be given up
+  int abandoned=0;
   uint16_t reg=0, size=0, object=0; uint8_t sub=0, count=0;
   bool write=false, upload=false;
   int polls=0, submissions=0;
@@ -16,9 +19,11 @@ struct Wire : MailboxTransport {
   MailboxEndpoint endpoint(uint16_t) const override {return {0x1000,128,0x1100,128};}
   uint8_t nextCounter(uint16_t) override {count=count%7+1;return count;}
   bool start(uint16_t, uint16_t r, bool w, const uint8_t* data,uint16_t n) override {
+    if(submissions==refuseAt){refuseAt=-1;return false;}
     assert(!flight);flight=true;reg=r;write=w;size=n;std::copy_n(data,n,tx.begin());n2=n;++submissions;return true;
   }
   bool startCount(uint16_t r) override {
+    if(submissions==refuseAt){refuseAt=-1;return false;}
     assert(!flight);flight=true;counting=true;reg=r;++submissions;return true;
   }
   int poll(uint8_t* data) override {
@@ -54,7 +59,8 @@ struct Wire : MailboxTransport {
     else assert(reg==0x0805);
     return 1;
   }
-  void cancel() override {flight=false;}
+  void cancel() override {flight=counting=false;}
+  bool abandon() override {if(holdsReplies){++abandoned;cancel();}return holdsReplies;}
 };
 void drive(AsyncMailbox& box, Wire& wire, MailboxRequest::Ptr request){
   for(int i=0;i<200 && request->status==MailboxStatus::Pending;++i){
@@ -64,7 +70,10 @@ void drive(AsyncMailbox& box, Wire& wire, MailboxRequest::Ptr request){
   assert(request->status!=MailboxStatus::Pending);
 }
 #ifndef MAILBOX_TEST_NO_MAIN
-int main(){
+void lifecycle();
+void replies();
+int main(){lifecycle();replies();}
+void lifecycle(){
   Wire wire;AsyncMailbox box(wire);box.enable(2);
   auto write=box.submit(MailboxRequest::Kind::Write,1,0x34c6,1,4,0x12345678);
   drive(box,wire,write);assert(write->status==MailboxStatus::Success);
@@ -140,6 +149,46 @@ int main(){
   }
   assert(box.submit(MailboxRequest::Kind::Count,1,0x0000,0,2)->status==MailboxStatus::Unavailable);
   assert(box.submit(MailboxRequest::Kind::Read,0,0x603f,0,2)->status==MailboxStatus::Unavailable);
+}
+void replies(){
+  Wire wire;AsyncMailbox box(wire);box.enable(2);
+  // A read of a register or a count whose reply is missing is given up after kReplyCycles, and the
+  // next datagram goes out in that update; what changes the slave waits for kTimeout.
+  using Kind=MailboxRequest::Kind;
+  for(auto kind : {Kind::Register, Kind::Count, Kind::RegisterWrite, Kind::Read, Kind::Write}){
+    wire.frozen=true;
+    const bool repeatable=kind==Kind::Register || kind==Kind::Count;
+    const int abandoned=wire.abandoned;
+    auto lost=box.submit(kind,kind==Kind::Count?0:1,0x0130,0,2);
+    assert(lost->status==MailboxStatus::Pending);
+    box.tick();
+    for(int i=1;i<AsyncMailbox::kReplyCycles;++i){box.tick();assert(lost->status==MailboxStatus::Pending);}
+    auto next=box.submit(Kind::Register,2,0x0130,0,6);
+    const int submissions=wire.submissions;box.tick();
+    assert(lost->status==(repeatable?MailboxStatus::Timeout:MailboxStatus::Pending));
+    assert(wire.submissions-submissions==(repeatable?1:0) && wire.abandoned-abandoned==(repeatable?1:0));
+    for(int i=0;i<200 && !repeatable;++i){box.tick();assert(lost->status==MailboxStatus::Pending);}
+    box.tick(AsyncMailbox::Clock::now()+std::chrono::seconds(1));
+    assert(lost->status==MailboxStatus::Timeout);
+    box.disable();wire.frozen=false;box.enable(2);
+  }
+  // One that cannot be given up now is waited for, and its own reply still counts.
+  wire.frozen=true;wire.holdsReplies=false;
+  auto kept=box.submit(Kind::Register,2,0x0130,0,6);
+  for(int i=0;i<100;++i){box.tick();assert(kept->status==MailboxStatus::Pending && wire.flight);}
+  wire.frozen=false;box.tick();assert(kept->status==MailboxStatus::Success);
+  wire.holdsReplies=true;
+  // A send that fails says so, and leaves the slave's mailbox usable. Once an SDO's request is
+  // out, its outcome is unknown and the mailbox is not.
+  for(auto kind : {Kind::Register, Kind::Count, Kind::RegisterWrite, Kind::Read}){
+    wire.refuseAt=wire.submissions;
+    auto unsent=box.submit(kind,kind==Kind::Count?0:2,0x0130,0,2);box.tick();
+    assert(unsent->status==MailboxStatus::NotSent && !wire.flight);
+  }
+  auto usable=box.submit(Kind::Read,2,0x603f,0,2);
+  wire.refuseAt=wire.submissions+3; // SM1 check, SM0 check, request, SM1 check
+  drive(box,wire,usable);assert(usable->status==MailboxStatus::TransportError);
+  assert(box.submit(Kind::Read,2,0x603f,0,2)->status==MailboxStatus::Unavailable);
   box.disable();
 }
 

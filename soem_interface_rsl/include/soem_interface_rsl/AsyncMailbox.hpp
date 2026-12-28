@@ -12,7 +12,7 @@
 
 namespace soem_interface_rsl {
 
-enum class MailboxStatus { Pending, Success, Abort, Timeout, TransportError, Invalid, Unavailable, Cancelled };
+enum class MailboxStatus { Pending, Success, Abort, Timeout, TransportError, NotSent, Invalid, Unavailable, Cancelled };
 inline const char* mailboxStatusName(MailboxStatus status) {
   switch (status) {
     case MailboxStatus::Pending: return "pending";
@@ -20,6 +20,7 @@ inline const char* mailboxStatusName(MailboxStatus status) {
     case MailboxStatus::Abort: return "SDO abort";
     case MailboxStatus::Timeout: return "mailbox timeout";
     case MailboxStatus::TransportError: return "datagram failed";
+    case MailboxStatus::NotSent: return "datagram not sent";
     case MailboxStatus::Invalid: return "invalid request or response";
     case MailboxStatus::Unavailable: return "mailbox unavailable (inactive, full, or quarantined)";
     case MailboxStatus::Cancelled: return "bus left OP before completion";
@@ -59,6 +60,9 @@ class MailboxTransport {
   // when the WKC is 1.
   virtual int poll(uint8_t* data) = 0;
   virtual void cancel() = 0;
+  // Gives the datagram in flight up while its reply may still come. That reply must never be
+  // taken for a later datagram's. False: it cannot be given up now, keep polling.
+  virtual bool abandon() { cancel(); return true; }
 };
 
 // Expedited CoE only (1..4-byte objects); segmented/complete-access startup
@@ -69,6 +73,12 @@ class AsyncMailbox {
   using Clock = std::chrono::steady_clock;
   // SOEM EC_TIMEOUTRXM: transaction lifetime, never a per-cycle blocking wait.
   static constexpr auto kTimeout = std::chrono::microseconds(700000);
+  // Cycles a register read or a slave count waits for its reply; lost, it is sent again.
+  // A reply is there one cycle after its datagram, so four more leave room for a late one,
+  // and two lost in a row still fit into the 100 ms a drive's feedback stays valid: a round
+  // over 25 slaves is 28 of its 50 cycles at 2 ms. Everything else changes the slave, and
+  // keeps kTimeout.
+  static constexpr int kReplyCycles = 5;
   static constexpr size_t kQueueCapacity = 64;
   static constexpr size_t kMaxMailbox = 1486; // SOEM EC_MAXMBX
   explicit AsyncMailbox(MailboxTransport& transport) : transport_(transport) {}
@@ -107,7 +117,12 @@ class AsyncMailbox {
     if (inFlight_) {
       if (now - started_ >= kTimeout) { finish(MailboxStatus::Timeout, sentMailbox_); return; }
       const int result = transport_.poll(buffer_.data());
-      if (result < 0) return;
+      if (result < 0) {
+        if (++polls_ < kReplyCycles || !repeatable(active_->kind) || !transport_.abandon()) return;
+        finish(MailboxStatus::Timeout);
+        startNext(now);
+        return;
+      }
       inFlight_ = false;
       if (phase_ == Phase::Count) {
         active_->value = static_cast<uint32_t>(result);
@@ -165,7 +180,8 @@ class AsyncMailbox {
     if (now - started_ >= kTimeout) { finish(MailboxStatus::Timeout, sentMailbox_); return; }
     if (phase_ == Phase::Count) {
       inFlight_ = transport_.startCount(active_->index);
-      if (!inFlight_) finish(MailboxStatus::TransportError);
+      polls_ = 0;
+      if (!inFlight_) finish(MailboxStatus::NotSent);
       return;
     }
     buffer_.fill(0);
@@ -192,13 +208,18 @@ class AsyncMailbox {
       case Phase::Count: break;
     }
     inFlight_ = transport_.start(active_->slave, reg, write, buffer_.data(), size);
+    polls_ = 0;
     if (inFlight_ && phase_ == Phase::Send) sentMailbox_ = true;
-    if (!inFlight_) finish(MailboxStatus::TransportError, sentMailbox_);
+    // An SDO whose request went out is not unsent: its outcome is unknown.
+    if (!inFlight_) finish(sentMailbox_ ? MailboxStatus::TransportError : MailboxStatus::NotSent, sentMailbox_);
   }
 
   enum class Phase { DrainStatus, Drain, SendStatus, Send, ReceiveStatus, Receive, Register, Count };
   static bool isCoe(MailboxRequest::Kind kind) {
     return kind == MailboxRequest::Kind::Read || kind == MailboxRequest::Kind::Write;
+  }
+  static bool repeatable(MailboxRequest::Kind kind) {
+    return kind == MailboxRequest::Kind::Register || kind == MailboxRequest::Kind::Count;
   }
   struct Queued { MailboxRequest::Ptr request; Clock::time_point queued; };
   void put16(size_t at, uint16_t value) { buffer_[at] = value; buffer_[at+1] = value >> 8; }
@@ -250,6 +271,7 @@ class AsyncMailbox {
   Phase phase_{Phase::DrainStatus};
   MailboxEndpoint endpoint_{};
   uint8_t counter_{0};
+  int polls_{0}; // without a reply, of the datagram in flight
   std::array<uint8_t, kMaxMailbox> buffer_{};
 };
 } // namespace soem_interface_rsl

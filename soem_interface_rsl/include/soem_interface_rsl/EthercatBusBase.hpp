@@ -187,6 +187,10 @@ class SOEM_RSL_EXPORT EthercatBusBase : private EthercatBusBaseTemplateAdapter {
   // this spacing, matching the master's 250 ms bus monitor; a changed value
   // has every slave read again at once.
   static constexpr std::chrono::milliseconds kDegradedSweepPeriod{250};
+  // Cycles in a row without any process frame back before the link counts as down and every
+  // unanswered slave as silent. At 2 ms that is the 100 ms the drives' feedback stays valid,
+  // so a shorter interruption makes no slave silent.
+  static constexpr int kLinkDownCycles = 50;
   // Slaves answering a broadcast read on a bus that is not started (opens and
   // closes the segment, writes nothing); -1 when started or not openable.
   int probeSlaveCount();
