@@ -317,6 +317,8 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
           return observedAL_[static_cast<uint16_t>(slave->getAddress())].load() == EC_STATE_NONE;
         }))
       requestSweep();
+    // A sweep that was cut may have left one of them recorded silent.
+    if (sweepDue_ && !diagnosticSweep_) startSweep();
     previousWkc_ = wkc_;
     exchangedSinceAl_.fill(true);
     reportWorkingCounter(expectedWorkingCounter);

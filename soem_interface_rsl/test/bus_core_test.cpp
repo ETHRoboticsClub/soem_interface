@@ -1203,6 +1203,32 @@ TEST(BusCore, AReturnedSlavesSilenceIsReadAgainAtOnce) {
   }
 }
 
+// A sweep cut while the counter changed leaves slaves due, and they may have come back meanwhile.
+TEST(BusCore, NoSilenceOutlastsTheReturnOfFlappingSlaves) {
+  constexpr uint16_t kFirst = 3, kLast = 7;
+  for (int flaps = 0; flaps < 60; ++flaps) {
+    SCOPED_TRACE(flaps);
+    Segment s;
+    s.run();
+    const auto put = [&](uint16_t state) {
+      for (uint16_t slave = kFirst; slave <= kLast; ++slave)
+        s.put(slave, state);
+    };
+    for (int i = 0; i < 4 * flaps; ++i) {
+      if (i % 2 == 0)
+        put(i % 4 ? kOp : kNone);
+      s.cycle();
+    }
+    put(kOp);
+    for (int i = 0; i < 2 * Segment::kRound; ++i)
+      s.cycle();
+    for (uint16_t slave = kFirst; slave <= kLast; ++slave) {
+      const auto al = s.bus->getSlaveALStatus(slave);
+      EXPECT_FALSE(al.observed && al.state == kNone) << "slave " << slave;
+    }
+  }
+}
+
 // An AL read waits for the SDO before it, six datagrams, so the bound of one round does not hold.
 TEST(BusCore, ASlaveLostDuringSdoTrafficIsFoundOneReadPerSdo) {
   Segment s;
