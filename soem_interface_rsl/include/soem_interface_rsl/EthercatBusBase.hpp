@@ -410,6 +410,12 @@ class SOEM_RSL_EXPORT EthercatBusBase : private EthercatBusBaseTemplateAdapter {
   }
 
   /*!
+   * Whether every byte of a slave's TxPDO buffer is zero.
+   * @param slave Address of the slave.
+   */
+  [[nodiscard]] bool inputsAllZero(uint16_t slave) const;
+
+  /*!
    * Write an RxPDO to the buffer.
    * @param slave Address of the slave.
    * @param rxPdo RxPDO container.

@@ -148,6 +148,7 @@ struct ScriptedTransport final : BusTransport {
   int wkc_{0};
   std::deque<int> wkcScript_;
   std::vector<std::vector<uint8_t>> outputs_, inputs_;
+  std::set<uint16_t> absent_; // slaves that write no inputs into the frame
   std::vector<AlStatus> al_;
   std::deque<TransportError> errors_;
   int sdoResult_{1};
@@ -196,6 +197,9 @@ struct ScriptedTransport final : BusTransport {
       wkc_ = wkcScript_.front();
       wkcScript_.pop_front();
     }
+    for (uint16_t s = 1; s <= count_ && wkc_ > 0; ++s)
+      if (!absent_.count(s))
+        std::fill(inputs_[s].begin(), inputs_[s].end(), 0xBB);
     return wkc_;
   }
   void requestAlState(uint16_t slave, uint16_t state) override {
@@ -262,6 +266,9 @@ struct ScriptedSlave final : EthercatSlaveBase {
   bool startup() override {
     log_.add("slave.startup:" + name_);
     return startupResult;
+  }
+  bool answered() const override {
+    return !bus_->inputsAllZero(static_cast<uint16_t>(address_));
   }
   void updateRead() override {
     log_.add("slave.read:" + name_);
@@ -891,6 +898,7 @@ struct Segment : Fixture {
   // The change's own cycle, one AL read a cycle, the one in flight at the change, its answer.
   static constexpr int kRound = kSlaves + 3;
   std::map<uint16_t, uint16_t> fallen; // slaves out of OP; kNone: silent
+  std::set<uint16_t> zeros;            // answer, but send only zeros
   std::set<uint16_t> delivered;        // whose data the last cycle handed on
   int datagrams{0};                    // the mailbox's in the last cycle
   Segment() : Fixture(kSlaves) {}
@@ -921,6 +929,10 @@ struct Segment : Fixture {
   }
   void cycle(std::optional<int> wkc = {}) {
     transport->wkc_ = wkc.value_or(counter());
+    transport->absent_ = zeros;
+    for (const auto& [slave, state] : fallen)
+      if ((state & 0x0f) != kSafeOp)
+        transport->absent_.insert(slave);
     log.events.clear();
     bus->updateWrite();
     bus->updateRead();
@@ -1000,6 +1012,170 @@ TEST(BusCore, AConnectorThatBouncesIsFoundOneRoundAfterItsLastContact) {
     s.put(2, kNone);
     EXPECT_LE(s.cyclesWithheld(lost), Segment::kRound);
   }
+}
+
+// The counter stays as it was, so only the empty input block tells that the lost slave is gone.
+TEST(BusCore, ASlaveLostAsAnotherReturnsHasNoDataHandedOn) {
+  for (const uint16_t returning : {1, 13, Segment::kSlaves})
+    for (const uint16_t lost : {2, 12, Segment::kSlaves - 1})
+      // From inside the sweep that follows the first loss to long after it.
+      for (const int after : {0, 5, 20, 60, 150}) {
+        SCOPED_TRACE(std::to_string(returning) + " returns as " + std::to_string(lost) +
+                     " is lost, cycle " + std::to_string(after));
+        Segment s;
+        s.run();
+        s.put(returning, kNone);
+        ASSERT_LE(s.cyclesWithheld({returning}), Segment::kRound);
+        for (int i = 0; i < after; ++i)
+          s.cycle();
+        s.put(returning, kOp);
+        s.put(lost, kNone);
+        int withheld = 0;
+        for (int cycles = 0; !s.everyoneElseDelivered({lost}); ++cycles) {
+          ASSERT_LT(cycles, Segment::kLossCycles);
+          s.cycle();
+          ASSERT_LE(s.datagrams, 1);
+          ASSERT_FALSE(s.delivered.count(lost)) << "cycle " << cycles;
+          withheld += s.delivered.empty();
+        }
+        EXPECT_LE(withheld, Segment::kRound);
+      }
+}
+
+// The swap at every offset of the sweep that looks for the first loss, also with a lost AL reply.
+TEST(BusCore, ASwapDuringTheSweepIsFoundWithinTheLossTimeout) {
+  for (const bool reply_lost : {false, true}) {
+    int longest = 0;
+    for (const uint16_t returning : {1, 13, Segment::kSlaves})
+      for (const uint16_t lost : {2, 12, Segment::kSlaves - 1})
+        for (int into = 1; into <= 2 * Segment::kRound; ++into) {
+          SCOPED_TRACE(std::to_string(returning) + " returns as " + std::to_string(lost) +
+                       " is lost, cycle " + std::to_string(into) +
+                       (reply_lost ? ", one reply lost" : ""));
+          Segment s;
+          s.run();
+          s.put(returning, kNone);
+          for (int i = 0; i < into; ++i)
+            s.cycle();
+          s.put(returning, kOp);
+          s.put(lost, kNone);
+          s.transport->mailbox_.loseNext = reply_lost;
+          int withheld = 0;
+          for (int cycles = 0; !s.everyoneElseDelivered({lost}); ++cycles) {
+            ASSERT_LT(cycles, Segment::kLossCycles);
+            s.cycle();
+            ASSERT_FALSE(s.delivered.count(lost)) << "cycle " << cycles;
+            withheld += s.delivered.empty();
+          }
+          longest = std::max(longest, withheld);
+          for (int i = 0; i < Segment::kLossCycles; ++i) {
+            s.cycle();
+            ASSERT_TRUE(s.everyoneElseDelivered({lost})) << "cycle " << i << " after";
+          }
+          EXPECT_EQ(s.bus->getSlaveALStatus(lost).state, kNone);
+          for (uint16_t slave = 1; slave <= Segment::kSlaves; ++slave)
+            if (slave != lost) {
+              EXPECT_NE(s.bus->getSlaveALStatus(slave).state, kNone) << slave;
+            }
+        }
+    RecordProperty(reply_lost ? "withheld_reply_lost" : "withheld", longest);
+    if (!reply_lost) {
+      EXPECT_LE(longest, Segment::kRound / 2) << "the slaves without data are read first";
+    }
+  }
+}
+
+// Both drives of the swap are still recorded silent: neither counts as exchanging.
+TEST(BusCore, ASwapOfTwoSlavesRecordedSilentIsFoundWithinTheLossTimeout) {
+  for (uint16_t back = 1; back <= Segment::kSlaves; back += 2)
+    for (uint16_t other = 2; other <= Segment::kSlaves; other += 2)
+      for (int after = 1; after <= 10; ++after) {
+        SCOPED_TRACE(std::to_string(back) + " returns, " + std::to_string(after) +
+                     " cycles later " + std::to_string(other) + " does as it drops out again");
+        Segment s;
+        s.run();
+        s.put(back, kNone);
+        s.put(other, kNone);
+        for (int i = 0; i < 200; ++i)
+          s.cycle();
+        ASSERT_TRUE(s.everyoneElseDelivered({back, other}));
+        s.put(back, kOp);
+        for (int i = 0; i < after; ++i)
+          s.cycle();
+        s.put(back, kNone);
+        s.put(other, kOp);
+        int withheld = 0;
+        for (int i = 0; i < 2 * Segment::kLossCycles; ++i) {
+          s.cycle();
+          ASSERT_FALSE(s.delivered.count(back)) << "cycle " << i;
+          withheld = s.delivered.count(back == 11 ? 13 : 11) ? 0 : withheld + 1;
+          ASSERT_LE(withheld, Segment::kRound);
+        }
+        EXPECT_TRUE(s.everyoneElseDelivered({back}));
+      }
+}
+
+// Two slaves return in SAFE-OP as a third falls to it: +1 +1 -2. Nobody newly lacks data.
+TEST(BusCore, SlavesThatReturnBehindAnUnchangedCounterAreReadAtOnce) {
+  Segment s;
+  s.run();
+  s.put(3, kNone);
+  s.put(8, kNone);
+  for (int i = 0; i < 200; ++i)
+    s.cycle();
+  const int before = s.counter();
+  for (const uint16_t slave : {3, 8, 15})
+    s.put(slave, kSafeOp);
+  ASSERT_EQ(s.counter(), before);
+  int cycles = 0;
+  for (; cycles < Segment::kLossCycles && !s.everyoneElseDelivered({}); ++cycles)
+    s.cycle();
+  EXPECT_LE(cycles, Segment::kRound);
+}
+
+// What a wrong assumption about a drive costs: a slave that answers with only zeros is withheld
+// while the counter is short, and only it. Below SAFE-OP a slave is not asked for data.
+TEST(BusCore, AnAnsweringSlaveThatSendsOnlyZerosIsWithheldOnlyWhileTheCounterIsShort) {
+  constexpr uint16_t kLost = 20, kZeros = 7, kPreOp = 3;
+  for (const uint16_t state : {kOp, kSafeOp}) {
+    SCOPED_TRACE(state);
+    Segment s;
+    s.run();
+    s.zeros = {kZeros};
+    s.cycle();
+    EXPECT_TRUE(s.everyoneElseDelivered({})) << "full counter";
+    s.put(kZeros, state);
+    s.put(kPreOp, 0x02);
+    s.put(kLost, kNone);
+    const std::set<uint16_t> withheld{kLost, kZeros, kPreOp};
+    EXPECT_LE(s.cyclesWithheld(withheld), Segment::kRound);
+    int datagrams = 0;
+    for (int i = 0; i < 8 * Segment::kRound; ++i) {
+      s.cycle();
+      EXPECT_TRUE(s.everyoneElseDelivered(withheld)) << i;
+      if (i >= 4 * Segment::kRound) // past the sweep and its error counters
+        datagrams += s.datagrams;
+    }
+    EXPECT_LE(datagrams, 2 * Segment::kSlaves) << "it keeps no sweep going";
+    EXPECT_EQ(s.bus->getSlaveALStatus(kZeros).state, state) << "not lost";
+    EXPECT_EQ(s.bus->getSlaveALStatus(kPreOp).state, 0x02);
+    for (const auto slave : withheld)
+      s.put(slave, kOp);
+    s.cycle();
+    EXPECT_TRUE(s.everyoneElseDelivered({}));
+  }
+}
+
+TEST(BusCore, ALostFrameLeavesNoOldInputsBehind) {
+  Segment s;
+  s.run();
+  s.cycle();
+  ASSERT_FALSE(s.bus->inputsAllZero(1));
+  s.transport->wkc_ = -1; // nothing came back
+  s.bus->updateWrite();
+  s.bus->updateRead();
+  for (uint16_t slave = 1; slave <= Segment::kSlaves; ++slave)
+    EXPECT_TRUE(s.bus->inputsAllZero(slave)) << slave;
 }
 
 TEST(BusCore, ALostAlReplyDoesNotMakeAHealthySlaveSilent) {

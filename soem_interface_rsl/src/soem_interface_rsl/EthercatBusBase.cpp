@@ -180,6 +180,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       sweepCountersRead_.assign(slaves_.size(), false);
       alDue_.assign(slaves_.size(), false);
       suspects_.assign(slaves_.size(), false);
+      withoutData_.assign(slaves_.size(), false);
       recordedCounters_.assign(slaves_.size(), {});
       nSlaves_ = slaves_.size();
       initlialized_ = true;
@@ -293,20 +294,20 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
       }
       previousWkc_ = wkc_;
       reportWorkingCounter(expectedWorkingCounter);
+      // One slave lost in the frame in which another returns leaves the sum as it was: a slave
+      // that starts or stops leaving data has every slave read again, also if a sweep runs already.
+      if (slavesWithDataChanged()) requestSweep();
       // The working counter is one sum over the frame. When it equals exactly
       // what the slaves the AL sweep sees exchanging contribute, their data is
       // valid and only the others are withheld: one rebooted or unpowered slave
       // does not stale the whole bus. Any other shortfall withholds everyone.
       if (wkc_ != exchangingWorkingCounter()) return;
-      for (auto& slave : slaves_) {
-        if (exchanging(static_cast<uint16_t>(slave->getAddress()))) slave->updateRead();
-      }
-      {
+      for (size_t i = 0; i < slaves_.size(); ++i) {
+        const auto address = static_cast<uint16_t>(slaves_[i]->getAddress());
+        if (!exchanging(address) || withoutData_[i]) continue;
+        slaves_[i]->updateRead();
         std::lock_guard<std::mutex> guard(sourceTimeMutex_);
-        for (const auto& slave : slaves_) {
-          const auto address = static_cast<uint16_t>(slave->getAddress());
-          if (exchanging(address)) processDataSourceTimes_[address] = sourceTime;
-        }
+        processDataSourceTimes_[address] = sourceTime;
       }
       return;
     }
@@ -347,6 +348,11 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     //! Send the EtherCAT data.
     updateWriteStamp_ = std::chrono::high_resolution_clock::now();
     std::lock_guard<std::mutex> guard(contextMutex_);
+    // A frame that does not come back must not leave the last one's inputs as its own.
+    for (const auto& slave : slaves_) {
+      const auto in = transport_->inputs(static_cast<uint16_t>(slave->getAddress()));
+      std::fill_n(in.data, in.size, uint8_t{0});
+    }
     transport_->sendProcessData();
     sentProcessData_ = true;
   }
@@ -532,6 +538,17 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     else startSweep();
   }
 
+  // Asks every slave, also those recorded silent: two of them may swap before they are read.
+  bool slavesWithDataChanged() {
+    bool changed = false;
+    for (size_t i = 0; i < slaves_.size(); ++i) {
+      const bool empty = !slaves_[i]->answered();
+      changed = changed || empty != withoutData_[i];
+      withoutData_[i] = empty;
+    }
+    return changed;
+  }
+
   void serviceSweep() {
     if (evidencePending_ && counterSlave_ == 0) {
       sweepEvidence_ = true;
@@ -558,9 +575,9 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     sweepDue_ = cut;
   }
 
-  // Slaves once seen silent come first, taking turns with the round over the others. Whose turn
-  // it is follows no period, or a flapping slave could stay in step with its reads and be
-  // recorded wrong each time.
+  // Slaves once seen silent, or without data now, come first, taking turns with the round over
+  // the others. Whose turn it is follows no period, or a flapping slave could stay in step with
+  // its reads and be recorded wrong each time.
   size_t nextAlRead() {
     turn_ ^= turn_ << 13;
     turn_ ^= turn_ >> 17;
@@ -581,7 +598,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   size_t nextDue(size_t first, bool suspectsOnly) const {
     for (size_t step = 0; step < slaves_.size(); ++step) {
       const size_t i = (first + step) % slaves_.size();
-      if (alDue_[i] && (!suspectsOnly || suspects_[i])) return i;
+      if (alDue_[i] && (!suspectsOnly || suspects_[i] || withoutData_[i])) return i;
     }
     return slaves_.size();
   }
@@ -1022,6 +1039,12 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
     memcpy(buf, in.data, size);
   }
 
+  bool inputsAllZero(const uint16_t slave) const {
+    std::lock_guard<std::mutex> guard(contextMutex_);
+    const auto in = transport_->inputs(slave);
+    return std::all_of(in.data, in.data + in.size, [](uint8_t byte) { return byte == 0; });
+  }
+
   void writeRxPdo(const uint16_t slave, int size, const void* buf) {
     assert(static_cast<int>(slave) <= transport_->slaveCount());
     std::lock_guard<std::mutex> guard(contextMutex_);
@@ -1301,6 +1324,7 @@ struct EthercatBusBaseTemplateAdapter::EthercatSlaveBaseImpl {
   size_t alReads_{0}, alReadsLeft_{0};
   // Per slave index: to be read since the counter's last change; seen silent since OP.
   std::vector<bool> alDue_, suspects_;
+  std::vector<bool> withoutData_; // left no data in the last short frame
   bool readBeforeChange_{false}; // the AL read in flight
   uint32_t turn_{1};             // xorshift state, never 0
   size_t diagnosticSlave_{0}, counterSlave_{0}, roundCursor_{0}, suspectCursor_{0};
@@ -1364,6 +1388,8 @@ EthercatBusBase::EthercatBusBase(const std::string& name) : EthercatBusBaseTempl
 EthercatBusBase::EthercatBusBase(std::unique_ptr<BusTransport> transport) : EthercatBusBaseTemplateAdapter(std::move(transport)) {}
 
 EthercatBusBase::~EthercatBusBase() = default;
+
+bool EthercatBusBase::inputsAllZero(uint16_t slave) const { return pImpl_->inputsAllZero(slave); }
 
 bool EthercatBusBase::busIsAvailable(const std::string& name) {
   return soemInterfaceExists(name);
